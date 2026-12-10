@@ -154,9 +154,10 @@ describe("integration.yml — SSH target pull retry", () => {
     );
     expect(step, "ssh-transport job has no openssh-server step").toBeDefined();
     const run = step?.run ?? "";
-    expect(run).toContain("docker pull");
+    expect(run).toMatch(/if\s+docker pull\b/);
     expect(run).toContain("for attempt in 1 2 3");
     expect(run).toContain("sleep");
+    expect(run).toContain("exit 1");
     expect(run.indexOf("docker pull")).toBeLessThan(run.indexOf("docker run"));
   });
 });

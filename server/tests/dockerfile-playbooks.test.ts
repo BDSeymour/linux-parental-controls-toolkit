@@ -22,6 +22,9 @@
  *
  * The image-level "playbooks present" assertion runs per-PR in the CI
  * `docker-build` job (`docker run … test -f …/playbooks/activitywatch.yml`).
+ *
+ * Also guards the companion image/release workflow invariants in
+ * `.github/workflows/license-guard.yml` and `.github/workflows/release.yml`.
  */
 import { execFileSync } from "node:child_process";
 import {
@@ -138,29 +141,32 @@ const workflowJobSchema = z.object({
   steps: z.array(workflowStepSchema),
 });
 const workflowFileSchema = z.object({
+  permissions: z.record(z.string(), z.string()).optional(),
   jobs: z.record(z.string(), workflowJobSchema),
 });
 
 describe("license-guard.yml — GPL binary scan safety", () => {
   const workflowText = readFileSync(repoRoot(".github/workflows/license-guard.yml"), "utf8");
   const workflow = workflowFileSchema.parse(parse(workflowText));
+  const scanStep = workflow.jobs["check-gpl-binaries"]?.steps.find(
+    (s) => s.name === "Scan for GPL binaries",
+  );
 
-  it("caps job duration with timeout-minutes", () => {
+  it("caps job duration with timeout-minutes and scopes token to contents: read", () => {
+    expect(workflow.permissions).toEqual({ contents: "read" });
     const job = workflow.jobs["check-gpl-binaries"];
     expect(job, "license-guard.yml is missing check-gpl-binaries job").toBeDefined();
     expect(job?.["timeout-minutes"]).toBeGreaterThan(0);
     expect(job?.["timeout-minutes"]).toBeLessThanOrEqual(30);
   });
 
-  it("overrides docker ENTRYPOINT with a timeout guard and scans /app and /usr/local/bin", () => {
-    const job = workflow.jobs["check-gpl-binaries"];
-    const scanStep = job?.steps.find((s) => s.name === "Scan for GPL binaries");
+  it("overrides docker ENTRYPOINT with a timeout -k guard and scans /app and /usr/local/bin", () => {
     expect(scanStep, "Scan for GPL binaries step missing").toBeDefined();
     const run = scanStep?.run ?? "";
 
     // docker-entrypoint.sh ignores CMD args and runs node dist/main.js forever,
-    // so the scan MUST override --entrypoint and bound execution with timeout.
-    expect(run).toMatch(/timeout\s+\d+\s+docker run\s+--rm\s+--entrypoint\s+\S+/);
+    // so the scan MUST override --entrypoint and bound execution with timeout -k.
+    expect(run).toMatch(/timeout\s+-k\s+\d+\s+\d+\s+docker run\s+--rm\s+--entrypoint\s+\S+/);
     expect(run).toContain("/app");
     expect(run).toContain("/usr/local/bin");
     expect(run).toMatch(/-type f\s+(-perm \/111|-executable)/);
@@ -168,7 +174,17 @@ describe("license-guard.yml — GPL binary scan safety", () => {
     expect(run).not.toContain("|| true");
   });
 
-  it("ignores non-executable /app JS and YAML assets while catching GPL executables", () => {
+  it("runs the workflow's own find script: ignores non-executable /app assets and catches GPL executables", () => {
+    const run = scanStep?.run ?? "";
+    const scriptMatch = /--entrypoint\s+sh\s+\S+\s+-c\s+'([\s\S]+?)'/.exec(run);
+    expect(
+      scriptMatch,
+      "could not extract sh -c scan script from license-guard.yml",
+    ).not.toBeNull();
+    const rawScript = scriptMatch?.[1] ?? "";
+    const scanRoots = "/usr /usr/local/bin /bin /sbin /opt /app";
+    expect(rawScript).toContain(scanRoots);
+
     const scratch = mkdtempSync(join(tmpdir(), "pct-license-guard-"));
     try {
       const create = (rel: string, mode: number): void => {
@@ -185,81 +201,23 @@ describe("license-guard.yml — GPL binary scan safety", () => {
       create("app/ansible/playbooks/e2guardian-filtering.yml", 0o644);
       create("app/ansible/playbooks/activitywatch.yml", 0o644);
 
-      const cleanOut = execFileSync(
-        "find",
-        [
-          scratch,
-          "-type",
-          "f",
-          "-perm",
-          "/111",
-          "(",
-          "-name",
-          "ansible",
-          "-o",
-          "-name",
-          "ansible-*",
-          "-o",
-          "-name",
-          "ansible_*",
-          "-o",
-          "-name",
-          "timekpr*",
-          "-o",
-          "-name",
-          "e2guardian*",
-          "-o",
-          "-iname",
-          "adguardhome",
-          ")",
-        ],
-        { encoding: "utf8" },
-      ).trim();
-      expect(cleanOut).toBe("");
-
       // Executable GPL binaries anywhere under the scanned roots must be caught.
       create("app/bin/ansible-playbook", 0o755);
       create("usr/local/bin/timekpra", 0o755);
       create("usr/sbin/e2guardian", 0o755);
       create("app/AdGuardHome", 0o755);
+      create("app/AdGuardHome_linux_amd64", 0o755);
 
-      const dirtyOut = execFileSync(
-        "find",
-        [
-          scratch,
-          "-type",
-          "f",
-          "-perm",
-          "/111",
-          "(",
-          "-name",
-          "ansible",
-          "-o",
-          "-name",
-          "ansible-*",
-          "-o",
-          "-name",
-          "ansible_*",
-          "-o",
-          "-name",
-          "timekpr*",
-          "-o",
-          "-name",
-          "e2guardian*",
-          "-o",
-          "-iname",
-          "adguardhome",
-          ")",
-        ],
-        { encoding: "utf8" },
-      )
+      const adaptedScript = rawScript.replace(scanRoots, `"${scratch}"`);
+      const found = execFileSync("sh", ["-c", adaptedScript], { encoding: "utf8" })
         .trim()
         .split("\n")
         .map((line) => line.slice(scratch.length + 1))
         .sort();
 
-      expect(dirtyOut).toEqual([
+      expect(found).toEqual([
         "app/AdGuardHome",
+        "app/AdGuardHome_linux_amd64",
         "app/bin/ansible-playbook",
         "usr/local/bin/timekpra",
         "usr/sbin/e2guardian",

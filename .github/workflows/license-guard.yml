@@ -21,6 +21,9 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   check-gpl-binaries:
     name: No GPL binaries in Docker image
@@ -57,19 +60,11 @@ jobs:
 
           echo "Scanning image for GPL binaries that must not be bundled..."
 
-          # Override the ENTRYPOINT: docker-entrypoint.sh ignores CMD args and
-          # boots the dashboard server (which never exits), so running `find`
-          # without `--entrypoint` hangs until job timeout. `timeout 60` is a
-          # belt-and-braces guard matching ci.yml's docker-build check.
-          #
-          # Require `-type f -perm /111` (executable regular files) so our own
-          # non-executable assets under /app — e.g. compiled JS modules in
-          # /app/dist/ (ansible-venv.js, transport/ansible/e2guardian.js,
-          # transport/timekpr-mirror/*) and our YAML playbooks in
-          # /app/ansible/playbooks/ (e2guardian-filtering.yml) — never
-          # false-positive, while any bundled GPL binary under /usr,
-          # /usr/local/bin, /bin, /sbin, /opt, or /app is caught.
-          FOUND=$(timeout 60 docker run --rm --entrypoint sh pct-dashboard:license-check -c '
+          # Override ENTRYPOINT (docker-entrypoint.sh ignores CMD args and runs
+          # the server forever) and bound execution with `timeout -k 10 60`.
+          # Restrict to `-type f -perm /111` so non-executable JS/YAML assets
+          # under /app do not false-positive while bundled GPL binaries fail.
+          FOUND=$(timeout -k 10 60 docker run --rm --entrypoint sh pct-dashboard:license-check -c '
             set -e
             find /usr /usr/local/bin /bin /sbin /opt /app \
               -type f -perm /111 \
@@ -79,7 +74,7 @@ jobs:
                 -o -name "ansible_*" \
                 -o -name "timekpr*" \
                 -o -name "e2guardian*" \
-                -o -iname "adguardhome" \
+                -o -iname "adguardhome*" \
               \)
           ')
 
