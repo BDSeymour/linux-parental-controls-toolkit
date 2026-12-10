@@ -15,9 +15,11 @@ explains the underlying model.
 
 These guides cover the features that have shipped. More are added as
 features land (see the umbrella tracker
-[#122](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/122)) —
-planned next: granting reward time, reading the burndown views, and
-editing per-client DNS blocklists.
+[#122](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/122)) —
+planned next: granting reward time, reading the burndown views, and a
+dedicated walk-through for per-client DNS blocklists (see
+[Set up DNS filtering](set-up-dns-filtering.md) for the **DNS filtering**
+admin view that shipped in #97).
 
 ## See also
 

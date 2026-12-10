@@ -1,6 +1,6 @@
 # Plan — #122: Documentation pass — per-feature how-tos (Slice 1)
 
-Umbrella tracker [#122](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/122)
+Umbrella tracker [#122](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/122)
 (Phase 11 in [`docs/roadmap.md`](../roadmap.md)) asks for task-oriented
 how-to guides "once the features they describe have landed", worked
 **incrementally** as each feature merges. This plan scopes the **first
@@ -17,9 +17,11 @@ still in flight on open PRs and so cannot be documented accurately yet:
 - **Grant time** — the idempotent grant endpoint (#113) is on open PR #422.
 - **Read the burndown views** — usage views into `/admin` user-detail are
   still landing (#280).
-- **Per-client DNS blocklists** — #97 is on open PR #424 (the AdGuard
-  _modes_ setup, which this slice covers, is already merged; the per-client
-  blocklist editor is not).
+- **Per-client DNS blocklists** — #97 landed while this PR was open
+  (`DnsFilteringView` + `GET /api/dns/blocklist` /
+  `POST /api/dns/blocklist/apply`); Slice 1 covers the AdGuard _modes_
+  setup and points to the shipped **DNS filtering** admin view, leaving a
+  dedicated per-client blocklist walk-through as a follow-up under #122.
 
 Those get their own how-to as each feature lands; #122 stays open as the
 umbrella. This slice ships the guides whose features are on `main` today.
@@ -83,4 +85,4 @@ no GPL linkage; nothing touching the tamper-resistance ceiling.
 
 - Grant-time how-to → after #113 (PR #422) merges.
 - Burndown/usage-views how-to → after #280.
-- Per-client DNS blocklist how-to → after #97 (PR #424) merges.
+- Per-client DNS blocklist how-to → follow-up guide covering the #97 **DNS filtering** view (`GET /api/dns/blocklist` / `POST /api/dns/blocklist/apply`).

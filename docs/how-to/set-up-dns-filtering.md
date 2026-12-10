@@ -108,8 +108,13 @@ setup.
    the configured instance's REST API. A failure is caught and logged (and
    reported by the `GET /api/dns` status endpoint) rather than crashing the
    process — so check the dashboard logs / that endpoint if external DNS
-   isn't taking effect. (A dedicated admin-UI surface for DNS status and
-   per-client blocklists is still in progress — see #97.)
+   isn't taking effect. You can also inspect DNS status, preview the
+   per-client always-on domain blocklists derived from your `domain` deny
+   schedules, and push them with **Apply** from the dashboard's **DNS
+   filtering** view under `/admin` (or via `GET /api/dns/blocklist` and
+   `POST /api/dns/blocklist/apply` — see
+   [`server-deployment.md`](../server-deployment.md) → "Per-client domain
+   blocklists (the admin surface)").
 
 ## Switching modes later
 

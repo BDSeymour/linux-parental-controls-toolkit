@@ -81,7 +81,7 @@ call. The row remains for the audit trail with `revokedAt` set.
 Token issuance is shipped and independent of the inbound endpoints it
 gates. The **grants** consumer endpoint (`POST /api/integrations/grants`,
 which the `grants:write` scope authorizes) is still landing
-([#113](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/113)),
+([#113](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/113)),
 so a `grants:write` token you mint now is provisioned ahead of the endpoint
 that will consume it. When that endpoint ships, its own how-to will cover
 the grant request/idempotency contract; the token you issued here is the
