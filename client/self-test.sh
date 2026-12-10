@@ -66,6 +66,9 @@ PCT_GETENT="${PCT_GETENT:-getent}"
 PCT_SYSTEMCTL="${PCT_SYSTEMCTL:-systemctl}"
 PCT_CURL="${PCT_CURL:-curl}"
 PCT_TIMEKPRA="${PCT_TIMEKPRA:-timekpra}"
+PCT_SUDO="${PCT_SUDO:-sudo}"
+PCT_LINGER_DIR="${PCT_LINGER_DIR:-/var/lib/systemd/linger}"
+PCT_RUN_USER_DIR="${PCT_RUN_USER_DIR:-/run/user}"
 
 # Absolute path the scoped sudoers rule names (must match provision-agent-user.sh).
 PCT_TIMEKPRA_PATH="${PCT_TIMEKPRA_PATH:-/usr/bin/timekpra}"
@@ -80,9 +83,11 @@ PCT_E2GUARDIAN_SERVICE="${PCT_E2GUARDIAN_SERVICE:-e2guardian.service}"
 # ~/.config/autostart), kept in step with install-baseline-tools.sh (#268).
 PCT_TIMEKPR_CLIENT_DESKTOP="${PCT_TIMEKPR_CLIENT_DESKTOP:-timekpr-client.desktop}"
 
-# aw-server loopback bind (kept in step with install-baseline-tools.sh).
+# aw-server loopback bind + bounded startup retry (kept in step with install-baseline-tools.sh).
 AW_HOST="${AW_HOST:-127.0.0.1}"
 AW_PORT="${AW_PORT:-5600}"
+PCT_AW_PROBE_ATTEMPTS="${PCT_AW_PROBE_ATTEMPTS:-5}"
+PCT_AW_PROBE_DELAY="${PCT_AW_PROBE_DELAY:-1}"
 
 # Where install-client.sh (#76) persists the per-client enrolment record.
 PCT_STATE_DIR="${PCT_STATE_DIR:-/etc/pct}"
@@ -94,12 +99,20 @@ readonly PCT_SELFTEST_SUDOERS_BASENAME="pct-agent"
 # --- result accounting -----------------------------------------------------
 
 PCT_SELFTEST_PASSED=0
+PCT_SELFTEST_WARNED=0
 PCT_SELFTEST_FAILED=0
 
 # Record a passing check (also used to render the dry-run preview line).
 pct_selftest_pass() {
   PCT_SELFTEST_PASSED=$((PCT_SELFTEST_PASSED + 1))
   pct_ok "$1"
+}
+
+# Record a non-fatal warning (e.g. aw-server enabled with linger, awaiting the
+# supervised user's first login). Surfaces clearly without failing self-test.
+pct_selftest_warn() {
+  PCT_SELFTEST_WARNED=$((PCT_SELFTEST_WARNED + 1))
+  pct_warn "$1: $2"
 }
 
 # Record a failing check with a human-readable reason.
@@ -198,12 +211,12 @@ pct_selftest_sudoers() {
   expected="${PCT_AGENT_USER} ALL=(root) NOPASSWD: ${PCT_TIMEKPRA_PATH}"
   rules="$(grep -vE '^[[:space:]]*(#|$)' "$target")"
 
-  if ! printf '%s\n' "$rules" | grep -qxF "$expected"; then
+  if ! grep -qxF "$expected" <<<"$rules"; then
     pct_selftest_fail "$desc" "expected exactly '${expected}'"
     return 0
   fi
   # Any rule line that is not the expected one is "broader than intended".
-  if printf '%s\n' "$rules" | grep -vxF "$expected" | grep -q .; then
+  if grep -qvxF "$expected" <<<"$rules"; then
     pct_selftest_fail "$desc" "drop-in grants more than the single timekpra rule"
     return 0
   fi
@@ -269,25 +282,83 @@ pct_selftest_timekpr_client_autostart() {
 }
 
 # 7. aw-server is reachable on loopback and returns buckets.
+# Retries briefly to ride out `Type=simple` startup lag. When unreachable solely
+# because every supervised user has `aw-server.service` installed + enabled +
+# lingered and awaits a session (or is inactive/activating), warns instead of
+# failing; missing units/linger, dangling/masked links, or failed units still fail.
 pct_selftest_aw_server() {
   local desc="aw-server reachable on ${AW_HOST}:${AW_PORT}"
   pct_selftest_preview "$desc" && return 0
 
   local url="http://${AW_HOST}:${AW_PORT}/api/0/buckets/"
-  local body
-  if ! body="$("$PCT_CURL" --fail --silent --show-error --max-time 5 "$url" 2>/dev/null)"; then
-    pct_selftest_fail "$desc" "no 2xx from ${url} (is the aw-server user unit running?)"
-    return 0
+  local body="" attempt=1
+  while :; do
+    if body="$("$PCT_CURL" --fail --silent --show-error --max-time 5 "$url" 2>/dev/null)"; then
+      # The buckets endpoint returns a JSON object (`{}` when empty is still valid).
+      case "$(printf '%s' "$body" | tr -d '[:space:]')" in
+      '{'*)
+        pct_selftest_pass "$desc"
+        ;;
+      *)
+        pct_selftest_fail "$desc" "unexpected (non-JSON) response from ${url}"
+        ;;
+      esac
+      return 0
+    fi
+    [ "$attempt" -ge "$PCT_AW_PROBE_ATTEMPTS" ] && break
+    sleep "$PCT_AW_PROBE_DELAY"
+    attempt=$((attempt + 1))
+  done
+
+  if [ "$#" -gt 0 ]; then
+    local user passwd_line uid home unit_file wants_link linger_file bus_path state
+    local all_configured=1 any_bad=0
+    local pending_reasons=()
+    for user in "$@"; do
+      passwd_line="$("$PCT_GETENT" passwd "$user" 2>/dev/null | head -n1 || true)"
+      uid="$(printf '%s' "$passwd_line" | cut -d: -f3)"
+      home="$(printf '%s' "$passwd_line" | cut -d: -f6)"
+      [ -n "$home" ] || home="/home/${user}"
+
+      unit_file="${home}/.config/systemd/user/aw-server.service"
+      wants_link="${home}/.config/systemd/user/default.target.wants/aw-server.service"
+      linger_file="${PCT_LINGER_DIR}/${user}"
+
+      if [ -z "$uid" ] || [ ! -f "$unit_file" ] || [ ! -f "$wants_link" ] || [ ! -f "$linger_file" ]; then
+        all_configured=0
+        break
+      fi
+
+      bus_path="${PCT_RUN_USER_DIR}/${uid}/bus"
+      if [ ! -S "$bus_path" ]; then
+        pending_reasons+=("${user}: no active user session yet")
+      else
+        state="$("$PCT_SUDO" -u "$user" env \
+          "XDG_RUNTIME_DIR=${PCT_RUN_USER_DIR}/${uid}" \
+          "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
+          "$PCT_SYSTEMCTL" --user is-active aw-server.service 2>/dev/null || true)"
+        case "$state" in
+        inactive | activating)
+          pending_reasons+=("${user}: unit ${state}")
+          ;;
+        *)
+          any_bad=1
+          ;;
+        esac
+      fi
+    done
+
+    if [ "$all_configured" -eq 1 ] && [ "$any_bad" -eq 0 ] && [ "${#pending_reasons[@]}" -gt 0 ]; then
+      local summary
+      printf -v summary '%s, ' "${pending_reasons[@]}"
+      summary="${summary%, }"
+      pct_selftest_warn "$desc" \
+        "not yet listening on ${AW_HOST}:${AW_PORT} — aw-server.service is enabled with linger (${summary}); it will start automatically on the user's next login or reboot"
+      return 0
+    fi
   fi
-  # The buckets endpoint returns a JSON object (`{}` when empty is still valid).
-  case "$(printf '%s' "$body" | tr -d '[:space:]')" in
-  '{'*)
-    pct_selftest_pass "$desc"
-    ;;
-  *)
-    pct_selftest_fail "$desc" "unexpected (non-JSON) response from ${url}"
-    ;;
-  esac
+
+  pct_selftest_fail "$desc" "no 2xx from ${url} (is the aw-server user unit running?)"
 }
 
 # 8. e2guardian is active.
@@ -366,13 +437,17 @@ pct_self_test() {
   pct_selftest_timekpr_daemon
   pct_selftest_timekpra_users "$@"
   pct_selftest_timekpr_client_autostart "$@"
-  pct_selftest_aw_server
+  pct_selftest_aw_server "$@"
   pct_selftest_e2guardian
   pct_selftest_enrolment
 
-  local total=$((PCT_SELFTEST_PASSED + PCT_SELFTEST_FAILED))
+  local total=$((PCT_SELFTEST_PASSED + PCT_SELFTEST_WARNED + PCT_SELFTEST_FAILED))
   if [ "$PCT_SELFTEST_FAILED" -eq 0 ]; then
-    pct_ok "self-test passed: ${PCT_SELFTEST_PASSED}/${total} checks green"
+    if [ "$PCT_SELFTEST_WARNED" -gt 0 ]; then
+      pct_ok "self-test passed with warnings: ${PCT_SELFTEST_PASSED}/${total} checks green, ${PCT_SELFTEST_WARNED} warning(s) (see [warn] lines above)"
+    else
+      pct_ok "self-test passed: ${PCT_SELFTEST_PASSED}/${total} checks green"
+    fi
     return 0
   fi
   pct_err "self-test found problems: ${PCT_SELFTEST_FAILED}/${total} checks failed (see [error] lines above)"
