@@ -191,6 +191,58 @@ plan_strict() {
   [[ "$output" == *'"sshUser":"customagent"'* ]]
 }
 
+@test "--ssh-user propagates to provision, key authorization, and auth-failure hints" {
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"customagent","bearerToken":"B","sshPublicKey":"ssh-ed25519 AAAAKEY dashboard@pct","supervisedUsers":[]}'
+  export PCT_FAKE_VERIFY_RESPONSE='{"reachable":false,"failureClass":"auth","detail":"auth failed","verifiedAt":"1970-01-01T00:00:00.000Z"}'
+  ok_args --ssh-user customagent
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Provision the customagent service account"* ]]
+  [[ "$output" == *"authorize dashboard ssh key for customagent: ssh-ed25519 AAAAKEY dashboard@pct"* ]]
+  [[ "$output" == *"SSH key is not authorized for customagent"* ]]
+}
+
+@test "--ssh-user rejects root and malformed usernames" {
+  ok_args --ssh-user root
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"invalid --ssh-user"* ]]
+
+  ok_args --ssh-user 'bad"user'
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"invalid --ssh-user"* ]]
+}
+
+@test "--ssh-user propagates PCT_AGENT_USER to provision-agent-user, authorize_key, and self-test (real wiring)" {
+  local rec="${TMP}/ssh-user-rec"
+  local fake_selftest="${TMP}/fake-selftest.sh"
+  cat >"$fake_selftest" <<EOS
+#!/usr/bin/env bash
+echo "SELFTEST=\${PCT_AGENT_USER:-unset}" >>"${rec}"
+EOS
+  chmod +x "$fake_selftest"
+
+  run env -u PCT_DRY_RUN PCT_SELF_TEST="$fake_selftest" REC="$rec" bash -c '
+    source "$1"
+    pct_orch_require_root() { return 0; }
+    pct_orch_require_tools() { return 0; }
+    pct_require_supported_client() { return 0; }
+    pct_orch_check_reachable() { return 0; }
+    pct_orch_resolve_uid() { printf "1001"; }
+    pct_install_baseline_tools() { return 0; }
+    pct_orch_persist_credentials() { return 0; }
+    pct_orch_verify_connection() { return 0; }
+    pct_provision_agent_user() { echo "PROVISION=${PCT_AGENT_USER}" >>"$REC"; }
+    pct_authorize_ssh_key() { echo "AUTHORIZE=${PCT_AGENT_USER}" >>"$REC"; }
+    pct_orch_enrol() {
+      printf '\''{"clientId":7,"hostname":"h","sshUser":"customagent","bearerToken":"B","sshPublicKey":"ssh-ed25519 AAAAKEY d@pct","supervisedUsers":[]}'\''
+    }
+    pct_orch_main --server-url https://dash.lan --enrolment-token TOK --supervised-user alice --ssh-user customagent
+  ' _ "$SCRIPT"
+  [ "$status" -eq 0 ]
+  grep -qxF 'PROVISION=customagent' "$rec"
+  grep -qxF 'AUTHORIZE=customagent' "$rec"
+  grep -qxF 'SELFTEST=customagent' "$rec"
+}
+
 # --- version reporting (#164) ----------------------------------------------
 
 @test "reports the detected agent + component versions in the enrol body (#164)" {
@@ -240,6 +292,46 @@ plan_strict() {
   [[ "$output" != *'rm -rf'* ]]
   # The digit in the tool name must not be mistaken for the version value.
   [[ "$output" != *':"2guardian"'* ]]
+}
+
+disable_non_aw_probes() {
+  export PCT_DPKG_QUERY=pct-no-such-binary
+  export PCT_TIMEKPRA=pct-no-such-binary
+  export PCT_E2GUARDIAN=pct-no-such-binary
+  unset PCT_AWSERVER
+}
+
+@test "detects componentVersions.activitywatch from AW_PREFIX/.pct-aw-version" {
+  mkdir -p "$AW_PREFIX"
+  printf 'v0.13.2\n' >"${AW_PREFIX}/.pct-aw-version"
+  disable_non_aw_probes
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"componentVersions":{"activitywatch":"0.13.2"}'* ]]
+}
+
+@test "detects componentVersions.activitywatch from installed aw-server-rust binary when stamp is absent" {
+  local aw_bin="${AW_PREFIX}/activitywatch/aw-server-rust/aw-server-rust"
+  mkdir -p "$(dirname "$aw_bin")"
+  printf '#!/usr/bin/env bash\necho "aw-server-rust 0.13.2"\n' >"$aw_bin"
+  chmod +x "$aw_bin"
+  disable_non_aw_probes
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"componentVersions":{"activitywatch":"0.13.2"}'* ]]
+}
+
+@test "explicit PCT_AWSERVER overrides AW_PREFIX stamp and binary" {
+  mkdir -p "$AW_PREFIX"
+  printf 'v0.13.2\n' >"${AW_PREFIX}/.pct-aw-version"
+  local aw_stub="${TMP}/aw-server-stub"
+  printf '#!/usr/bin/env bash\necho "aw-server 0.14.0"\n' >"$aw_stub"
+  chmod +x "$aw_stub"
+  disable_non_aw_probes
+  export PCT_AWSERVER="$aw_stub"
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"componentVersions":{"activitywatch":"0.14.0"}'* ]]
 }
 
 # --- address reporting (#355) ----------------------------------------------
@@ -299,6 +391,83 @@ plan_strict() {
   # window), not a post-hoc chmod.
   [[ "$output" == *"install -m 0600 ${PCT_STATE_DIR}/pct-client.env"* ]]
   [[ "$output" == *"client credentials stored at ${PCT_STATE_DIR}/pct-client.env"* ]]
+}
+
+# --- verify-connection (#354) ----------------------------------------------
+
+@test "runs the post-enrol connectivity self-test after authorizing the key (#354)" {
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"BEARER-XYZ","sshPublicKey":null,"supervisedUsers":[]}'
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Verify the dashboard can reach this client over SSH"* ]]
+  # POSTs to the per-client verify endpoint with the id from the enrol response.
+  [[ "$output" == *"POST https://parentalcontrols.lan/api/clients/7/verify-connection"* ]]
+  # Default fake response is reachable → the loud pass verdict.
+  [[ "$output" == *"the dashboard reached this client over SSH"* ]]
+}
+
+@test "never prints the client bearer token in the verify step (#354)" {
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"SECRET-BEARER","sshPublicKey":null,"supervisedUsers":[]}'
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Authorization: Bearer <redacted>"* ]]
+  [[ "$output" != *"SECRET-BEARER"* ]]
+}
+
+@test "warns loudly with a DNS remediation hint on an unreachable verify (#354)" {
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"alice-pc.local","sshUser":"pct-agent","bearerToken":"B","sshPublicKey":null,"supervisedUsers":[]}'
+  export PCT_FAKE_VERIFY_RESPONSE='{"reachable":false,"failureClass":"dns","detail":"getaddrinfo ENOTFOUND alice-pc.local","verifiedAt":"1970-01-01T00:00:00.000Z"}'
+  ok_args
+  # A failed verify is a warning, not a rollback: the install still exits 0.
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"could NOT reach this client over SSH (dns)"* ]]
+  # The DNS hint names the client's own hostname (what the dashboard tried to
+  # resolve) — non-deterministic in CI — so assert the stable remediation text.
+  [[ "$output" == *"cannot resolve"* ]]
+  [[ "$output" == *"add extra_hosts/dns to the dashboard's compose file"* ]]
+  [[ "$output" == *"client enrolment complete"* ]]
+}
+
+@test "prints the auth-class remediation hint on an auth failure (#354)" {
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"B","sshPublicKey":null,"supervisedUsers":[]}'
+  export PCT_FAKE_VERIFY_RESPONSE='{"reachable":false,"failureClass":"auth","detail":"auth failed","verifiedAt":"1970-01-01T00:00:00.000Z"}'
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"could NOT reach this client over SSH (auth)"* ]]
+  [[ "$output" == *"SSH key is not authorized for pct-agent"* ]]
+}
+
+@test "does not run the verify step under --skip-enrol (#354)" {
+  PCT_STATE_DIR="${TMP}/etc-pct" plan --skip-enrol --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"Verify the dashboard can reach this client over SSH"* ]]
+}
+
+@test "soft-warns (no abort) when the dashboard has no SSH key yet: verify 503 (real run)" {
+  local stub="${TMP}/curl-503"
+  # First call (enrol) → 200 with a body; second (verify) → 503. Distinguish by URL.
+  cat >"$stub" <<'EOS'
+#!/usr/bin/env bash
+url="${@: -1}"
+case "$url" in
+  *"/verify-connection") out=""; for a in "$@"; do [ "$prev" = "--output" ] && out="$a"; prev="$a"; done
+    : >"$out"; printf '503' ;;
+  *"/enrol") out=""; for a in "$@"; do [ "$prev" = "--output" ] && out="$a"; prev="$a"; done
+    printf '{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"B","sshPublicKey":null,"supervisedUsers":[]}' >"$out"; printf '200' ;;
+  *) printf '200' ;;
+esac
+EOS
+  chmod +x "$stub"
+  run env -u PCT_DRY_RUN bash -c '
+    PCT_CURL="'"$stub"'"
+    PCT_OS_RELEASE="'"$OSREL"'"
+    PCT_STATE_DIR="'"${TMP}"'/etc-pct"
+    export PCT_CURL PCT_OS_RELEASE PCT_STATE_DIR
+    source "'"$SCRIPT"'"
+    pct_orch_verify_connection https://parentalcontrols.lan 7 BEARER h
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"can't run the SSH self-test yet"* ]]
 }
 
 # --- self-test hook --------------------------------------------------------
