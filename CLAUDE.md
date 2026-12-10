@@ -113,7 +113,7 @@ chosen for its plain-SQL migrations and lighter runtime).
 The dashboard exposes an authenticated JSON API at `/api/*` that is the
 single source of truth for both built-in frontends and for external
 systems. The first planned external integrator is
-[next-digital-wall-calendar](https://github.com/BenSeymourODB/next-digital-wall-calendar),
+[next-digital-wall-calendar](https://github.com/BDSeymour/next-digital-wall-calendar),
 which will call the dashboard to **grant** screen-time rewards when
 chores or calendar events are completed (e.g. "Alice finished her
 chores → grant +30 minutes of overall time today" or "+45 minutes of
@@ -245,7 +245,7 @@ than scaffolding everything up front.
 - Develop on the session's designated `claude/*` feature branch. Do not
   push elsewhere without explicit approval.
 - All non-trivial work should be tracked by an issue on the
-  [roadmap project](https://github.com/users/BenSeymourODB/projects/2).
+  [roadmap project](https://github.com/users/BDSeymour/projects/2).
 - Keep PRs small and focused on one milestone item at a time.
 
 ## Tamper resistance is deliberately bounded

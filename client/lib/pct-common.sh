@@ -170,14 +170,6 @@ pct_write_file() {
   cat >"$path"
 }
 
-# Recursively give a path to a Linux user (and their login group). Dry-run
-# aware. Used after writing into a supervised user's home as root, so the
-# files end up owned by the user rather than root.
-pct_chown_user() {
-  local user="$1" path="$2"
-  pct_run chown -R "${user}:" "$path"
-}
-
 # Set `KEY = VALUE` in a simple `key = value` config file, replacing an existing
 # (uncommented) assignment in place or appending it, and leaving every other
 # line untouched. Dry-run aware. Used to tune specific keys in an upstream
