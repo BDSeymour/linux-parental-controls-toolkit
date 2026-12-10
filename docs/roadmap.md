@@ -1,7 +1,7 @@
 # Roadmap
 
 Phased delivery plan for the toolkit. Each phase below maps to a milestone
-on the [roadmap project](https://github.com/users/BenSeymourODB/projects/2);
+on the [roadmap project](https://github.com/users/BDSeymour/projects/2);
 the bullets are the kind of issues that should be filed against that
 milestone. This file is a living document — update it as scope changes.
 
@@ -65,12 +65,12 @@ and, later, the PWA and external integrators).
   time-varying policy is represented before the schedule/budget CRUD and
   editors are built against the uniform-only model — captured as
   `docs/adr/0005-recurrence-and-date-scoping.md`
-  ([#139](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/139)).
+  ([#139](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/139)).
   Then **reserve the schema columns** it implies (recurrence representation
   on `Schedule`; `effective_from`/`effective_to` on `Exception`), with
   "no recurrence = always-on" as the degenerate default so there is no
   later migration
-  ([#146](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/146)).
+  ([#146](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/146)).
   Only the *decision* and column reservation live here; the *implementation*
   of recurring/date-specific behaviour is Phase 4 and Phase 13. (Pulled
   forward from Phase 13 because it shapes the most central tables.)
@@ -88,7 +88,7 @@ Goal: enrolling a fresh Mint client is one command.
   versions in the enrol payload, and reserve the version columns on
   `Client`, so the fleet-update work has a version inventory to diff
   against from day one (pulled forward from Phase 14;
-  [#164](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/164)).
+  [#164](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/164)).
 - **Server-hosted mirror for `timekpr-next`** so no install depends on a
   `launchpad.net` PPA-add: the dashboard keeps a `/data`-resident copy of the
   upstream package, refreshed by a background job and served over the LAN, and
@@ -98,7 +98,7 @@ Goal: enrolling a fresh Mint client is one command.
   PPA. Ship the MVP (serve the cached `.deb`, advertised at enrol) here; the
   signed apt index graduates to Phase 14. Design in
   [`docs/adr/0011-server-hosted-upstream-package-mirror.md`](adr/0011-server-hosted-upstream-package-mirror.md);
-  epic [#389](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/389)
+  epic [#389](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/389)
   (#391 landed the config seam; #392/#393/#394/#395 remain).
   *Pulled forward from Phase 14 (2026-08-20) — same reasoning as #164 above:
   it bites on every enrolment, including the Alpha-1 acceptance run (#261),
@@ -116,7 +116,7 @@ Goal: dashboard pushes overall session limits to clients.
   [ADR 0010](adr/0010-per-activity-enforcement-mechanism.md).)
 - [x] Offline-queue: changes for offline clients persisted and replayed on
   next reachable probe
-  ([#84](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/84)).
+  ([#84](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/84)).
   The durable store + coalescing + drain/replay loop + croner scheduler land
   here against injected SSH executor/probe seams; the live wiring activates
   with the `timekpra` push (#83) and the entrypoint's SSH-key bootstrap (#39).
@@ -124,13 +124,13 @@ Goal: dashboard pushes overall session limits to clients.
 - Recurring day-of-week time-windows on `Schedule` (allow/deny/extend on
   chosen weekdays between start/end times), pushed as Timekpr-nExT
   allowed-hours (and e2guardian window swaps in Phase 6)
-  ([#140](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/140)).
+  ([#140](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/140)).
 - Effective-policy resolution engine + `GET /api/.../effective?date=…`
   preview — the single "what applies for user U on day D" computation that
   enforcement, the burndown views, and the save-and-push diff all read;
   built here so time-window enforcement isn't coded against an interim
   contract, and extended later by weekday budgets and date overrides
-  ([#143](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/143)).
+  ([#143](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/143)).
   (Both pulled forward from Phase 13; they depend only on the Phase 2
   decision + column reservation.)
 
@@ -235,7 +235,7 @@ expiry, lock + grant-unlock on overall-screen-time expiry.
   `apiVersion`), so a later upgraded server can keep talking to clients
   that haven't updated yet. Cheap in the handshake now, impossible to
   retrofit onto already-deployed clients (pulled forward from Phase 14;
-  [#165](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/165)).
+  [#165](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/165)).
   The contract — two integer version axes (`apiVersion` + a new
   `eventProtocol`), the N-1 window, the `hello`/`accept`/`refuse`
   handshake, capability advertisement, and `update_required` semantics —
@@ -280,7 +280,7 @@ installable view of the system.
 ## Phase 10 — External integrations: family-calendar rewards
 
 Goal: API-compatibility with
-[next-digital-wall-calendar](https://github.com/BenSeymourODB/next-digital-wall-calendar)
+[next-digital-wall-calendar](https://github.com/BDSeymour/next-digital-wall-calendar)
 so chore/calendar completions can grant screen-time rewards.
 
 - `/api/integrations/*` endpoints, including `POST /grants` per
@@ -310,7 +310,7 @@ start in parallel with this phase, exactly as #118 precedes #113.
 
 - Reverse-proxy + TLS instructions for non-LAN deployments
   ([`reverse-proxy-tls.md`](reverse-proxy-tls.md);
-  [#119](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/119)).
+  [#119](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/119)).
 - Multi-admin / OIDC option. This is the first step beyond the
   single-admin Argon2 model of Phase 2; evaluate a managed TypeScript
   auth library (e.g. [Better-auth](https://www.better-auth.com/),
@@ -321,7 +321,7 @@ start in parallel with this phase, exactly as #118 precedes #113.
   pre-migration DB snapshot** taken on boot whenever migrations are
   pending, so a regretted server upgrade is recoverable — the safety net
   the current `docker pull` + restart path lacks (supports Phase 14;
-  [#166](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/166)).
+  [#166](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/166)).
 - Documentation pass: per-feature how-tos.
 - Optional: tamper-resistance review and AppArmor hardening pass.
 
@@ -336,7 +336,7 @@ complement to the toast/interrupt channel in
 Depends on Phase 5 (usage data), Phase 8b (`pct-client-agent` + cached
 budget), and Phase 9 (reuses the `/app` child-status Svelte view); it can
 land alongside Phase 10/11 rather than strictly last. Tracked in
-[#61](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/61);
+[#61](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/61);
 data model and rendering-shell decisions are fixed in
 [`docs/adr/0002-client-dashboard-shell.md`](adr/0002-client-dashboard-shell.md).
 
@@ -363,13 +363,13 @@ Phase 4.
 >
 > - The **recurrence + date-scoping decision** (ADR 0005) and the
 >   **schema column reservation** moved to **Phase 2**
->   ([#139](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/139),
->   [#146](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/146)) —
+>   ([#139](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/139),
+>   [#146](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/146)) —
 >   a decision is cheap now and a migration is expensive later.
 > - **Recurring day-of-week windows** and the **effective-policy
 >   resolution engine** moved to **Phase 4**
->   ([#140](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/140),
->   [#143](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/143)),
+>   ([#140](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/140),
+>   [#143](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/143)),
 >   alongside the transport that enforces them, so enforcement isn't coded
 >   against an interim contract.
 >
@@ -378,27 +378,27 @@ Phase 4.
 
 - Day-of-week-varying budgets (e.g. weekday vs. weekend quotas), composing
   with group-level budgets; plugs into the resolution engine as a layer
-  ([#141](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/141)).
+  ([#141](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/141)).
 - Date-specific / future-dated overrides (`effective_from` /
   `effective_to`) for specific days or ranges; extends the resolution
   engine and surfaces in the "coming up" views
-  ([#142](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/142)).
+  ([#142](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/142)).
 
 Both build on the Phase 2 column reservation
-([#146](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/146))
+([#146](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/146))
 and the Phase 4 resolver
-([#143](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/143)) —
+([#143](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/143)) —
 they add composition layers, not new tables — and compose with grants
 (Phase 10) and the user-group / group-budget work. The Phase 4
 recurring-windows capability
-([#140](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/140))
+([#140](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/140))
 is also the foundation the calendar-driven-schedules stretch goal
-([#125](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/125))
+([#125](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/125))
 builds on.
 
 The resolve-vs-materialize choice in ADR 0005 also bounds how much the
 data-retention work in
-[#135](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/135)
+[#135](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/135)
 has to purge: rule-based resolution means retention targets only *dated*
 data — usage samples, grants, audit, and date-specific overrides — not the
 recurrence rules themselves.
@@ -408,7 +408,7 @@ recurrence rules themselves.
 Goal: update a *running* deployment in place — both the server and the
 fleet of enrolled clients — safely, observably, and (for clients)
 server-orchestrated. Tracked by the epic
-[#163](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/163).
+[#163](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/163).
 
 > **Where we start from.** The server already has a happy-path upgrade
 > story (`docs/server-deployment.md` → "Upgrade path": `docker pull` a
@@ -433,15 +433,15 @@ Foundational pieces are pulled earlier (cheap now, expensive to retrofit
 once clients are deployed):
 
 - Client version reporting at enrolment + heartbeat → **Phase 3**
-  ([#164](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/164)).
+  ([#164](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/164)).
 - Version handshake + N-1 compatibility window on the event stream →
   **Phase 8b**
-  ([#165](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/165)).
+  ([#165](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/165)).
 - Automatic pre-migration DB backup, on the backup utility → **Phase 11**
-  ([#166](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/166)).
+  ([#166](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/166)).
 - Server-hosted `timekpr-next` mirror — the MVP that gets Launchpad off the
   client's install path → **Phase 3**
-  ([#389](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/389)).
+  ([#389](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/389)).
   The signed apt index stays here.
 
 Phase 14 itself:
@@ -449,30 +449,30 @@ Phase 14 itself:
 - ADR: client update distribution channel — dashboard-hosted apt repo vs
   GitHub Release fetch vs dashboard-proxied; license-boundary note (our
   agent `.deb` is ours to host; GPL tools stay upstream)
-  ([#167](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/167)).
+  ([#167](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/167)).
 - Publish the `pct-client` agent `.deb` from `release.yml` over the chosen
   channel, version-stamped to the release tag
-  ([#168](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/168)).
+  ([#168](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/168)).
 - `client-update` Ansible playbook: install/pin the target version,
   reconcile config, restart services gracefully
-  ([#169](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/169)).
+  ([#169](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/169)).
 - Server-driven update orchestration API + `/admin` UI: per-client / fleet,
   staged (canary) rollout, offline-queue + replay, audit log — reusing the
   Phase 4 transport patterns
-  ([#170](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/170)).
+  ([#170](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/170)).
 - Session-aware update scheduling: never interrupt an active supervised
   session, a grace countdown, or an in-flight force-close; maintenance
   window + override
-  ([#171](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/171)).
+  ([#171](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/171)).
 - `update.*` event types + a low-key user-facing "updating" notification,
   reusing the client-notifications channel
-  ([#172](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/172)).
+  ([#172](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/172)).
 - Server self-update runbook: health-gated boot, documented rollback, and
   the per-release fleet compatibility matrix
-  ([#173](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/173)).
+  ([#173](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/173)).
 - Fleet version dashboard: per-client version drift, "N behind",
   `update_required`, one-click update
-  ([#174](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/174)).
+  ([#174](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/174)).
 - Server-hosted mirror for upstream client packages (managed `timekpr-next`
   mirror) — **moved to Phase 3**, because getting Launchpad off the client's
   critical path is an *enrolment-time* fix, not a fleet-upgrade one. What
@@ -480,7 +480,7 @@ Phase 14 itself:
   scheduled auto-refresh that makes clean in-place `apt upgrade`/pinning/
   rollback possible. Design in
   [`docs/adr/0011-server-hosted-upstream-package-mirror.md`](adr/0011-server-hosted-upstream-package-mirror.md)
-  ([#389](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/389)).
+  ([#389](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/389)).
 
 Constraints carried from elsewhere in the project: the license boundary is
 unchanged — our agent `.deb` is permissive and ours to distribute, and GPL
@@ -496,7 +496,7 @@ hardening — `docs/client-install.md`).
 The phases above are the *build* plan; this section is the *release* plan —
 the points at which the toolkit is put in front of real users, and what must
 be true before each. Tracked operationally by the Alpha-1 readiness epic
-([#185](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/185)).
+([#185](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/185)).
 
 ### Alpha-1 — "screen-time dogfood" (maintainer + technical, forgiving households)
 
@@ -521,7 +521,7 @@ links/Schedules/Exceptions (#53 via #189/#244/#246) — have all landed.
 - `/admin` smoke/e2e coverage — the one open quality slice of #53 (all editors
   and login are functionally complete; `svelte-check` and the build are green).
 - "Add time today" same-day unlock lever
-  ([#257](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/257)).
+  ([#257](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/257)).
 
 **Fast-follow (not blocking the first install):**
 

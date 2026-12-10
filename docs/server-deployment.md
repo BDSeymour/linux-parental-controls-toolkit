@@ -15,7 +15,7 @@ The image is **dashboard code only**:
   the compiled output and production dependencies).
 - The `dashboard` Node package and its non-GPL npm dependencies
   (Fastify, zod, Drizzle ORM, better-sqlite3, ssh2, croner, argon2,
-  jose, etc.), plus the static frontend build.
+  etc.), plus the static frontend build.
 - A stock Python 3 interpreter (PSF-licensed, from the distro's
   `python3-venv` package). It exists **solely** so first-run setup can
   create the isolated Ansible venv in the data volume; no dashboard
@@ -320,11 +320,10 @@ modelled on the AdGuard Home trichotomy above and decided in
 [`docs/adr/0011-server-hosted-upstream-package-mirror.md`](adr/0011-server-hosted-upstream-package-mirror.md)
 (tracking issue #389).
 
-> **Status:** this release ships the configuration seam only (issue #391).
-> The background fetch/refresh job (#392), the served apt index + enrol-time
-> advertisement (#393), and the client-side repo path (#394) land in
-> subsequent Phase-14 slices; setting `managed`/`external` has no runtime
-> effect yet.
+> **Status:** the config seam (#391) and background refresh job (#392,
+> via `PCT_TIMEKPR_MIRROR_REFRESH_CRON`) now fetch `.deb` artifacts into
+> `PCT_TIMEKPR_MIRROR_DIR`. The served apt index + enrol advertisement
+> (#393) and client repo path (#394) are still ahead in Phase 14.
 
 | Mode | What the dashboard does | When to use it |
 |---|---|---|
@@ -344,6 +343,7 @@ PCT_TIMEKPR_MIRROR=managed
 PCT_TIMEKPR_MIRROR_DIR=/data/apt/timekpr        # apt repo lives here
 PCT_TIMEKPR_MIRROR_PACKAGE=timekpr-next         # or timekpr-next-beta
 PCT_TIMEKPR_MIRROR_VERSION=0.5.5                # optional: pin a version; newest if unset
+PCT_TIMEKPR_MIRROR_REFRESH_CRON="0 3 * * *"     # optional: refresh schedule (default 03:00 daily)
 
 # external — point at an apt repo you already host
 PCT_TIMEKPR_MIRROR=external
@@ -376,7 +376,7 @@ mode.
 ```yaml
 services:
   dashboard:
-    image: ghcr.io/benseymourodb/linux-parental-controls-toolkit:latest
+    image: ghcr.io/bdseymour/linux-parental-controls-toolkit:latest
     container_name: pct-dashboard
     restart: unless-stopped
     ports:
@@ -404,14 +404,16 @@ secrets:
 ```yaml
 services:
   dashboard:
-    image: ghcr.io/benseymourodb/linux-parental-controls-toolkit:latest
+    image: ghcr.io/bdseymour/linux-parental-controls-toolkit:latest
     container_name: pct-dashboard
     restart: unless-stopped
     ports:
       - "8000:8000"          # dashboard UI
       - "53:53/udp"          # AdGuard DNS
       - "53:53/tcp"          # AdGuard DNS
-      - "3000:3000"          # AdGuard's own admin UI (optional)
+      # AdGuard's web/REST UI stays bound to 127.0.0.1:<PCT_ADGUARD_ADMIN_PORT>
+      # for the dashboard only (ADR 0009); do not publish 3000:3000, and use
+      # `external` mode if you want direct browser access to AdGuard's UI.
     volumes:
       - pct_data:/data
     environment:
@@ -434,10 +436,12 @@ application-layer caveats behind a proxy.
 
 The reverse proxy is also where volumetric/DoS protection belongs — the
 dashboard does not rate-limit by request volume. It does apply a small
-per-IP **failed-attempt** limiter in the application layer to the two
-surfaces that face unauthenticated callers (the admin login and the
-token-authenticated `POST /api/clients/enrol` enrolment exchange, issue
-#154), as cheap defence-in-depth that holds even with no proxy in front;
+per-IP **failed-attempt** limiter in the application layer to the
+surfaces that face unauthenticated callers (the admin login
+`POST /api/auth/login`, the child PIN login `POST /api/app/session`
+keyed per `(user, IP)`, and the token-authenticated
+`POST /api/clients/enrol` enrolment exchange; issues #154, #112), as
+cheap defence-in-depth that holds even with no proxy in front;
 that is throttling of *failures*, not a substitute for proxy-level rate
 limiting. That limiter keys on `request.ip`; behind a proxy, set
 `PCT_TRUST_PROXY` (off by default) so it sees the real client IP rather
@@ -518,9 +522,10 @@ failed-attempt limiter" (#235).
   set is exactly what such a library exists to provide. Reconcile its
   managed tables with this repo's committed drizzle-kit migrations as
   part of that evaluation.
-- Client SSH access uses a single dedicated key generated on first run;
-  rotation is a one-click action in the dashboard that pushes a new key
-  via the existing connection.
+- Client SSH access uses a single dedicated Ed25519 key generated on first
+  run. One-click rotation from the dashboard UI is not yet implemented; to
+  rotate manually, replace the key pair under `/data/secrets/ssh/` and
+  update `authorized_keys` on each client.
 
 ## Reaching clients over SSH — target selection
 

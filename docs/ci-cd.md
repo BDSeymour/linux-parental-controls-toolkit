@@ -144,7 +144,7 @@ prerelease `vMAJOR.MINOR.PATCH-<suffix>` (e.g. `v1.2.0` or `v0.1.0-alpha.1`).
 1. **Unit test gate** — runs the full unit suite. A failing test blocks the
    release; do not bypass this.
 2. **Docker build and push** — builds the server image and pushes it to
-   `ghcr.io/benseymourodb/linux-parental-controls-toolkit`. A **stable** tag
+   `ghcr.io/bdseymour/linux-parental-controls-toolkit`. A **stable** tag
    publishes three tags (`1.2.0`, `1.2`, and `latest`); a **prerelease** tag
    publishes only the exact version (`0.1.0-alpha.1`) and does **not** move
    `latest` or the `{{major}}.{{minor}}` alias (`flavor: latest=auto`).
