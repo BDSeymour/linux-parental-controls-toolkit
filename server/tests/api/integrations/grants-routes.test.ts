@@ -9,16 +9,18 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { SESSION_COOKIE } from "../../../src/auth/session.js";
 import { loadSettings, type Settings } from "../../../src/config.js";
+import { issueIntegrationToken } from "../../../src/integrations/tokens.js";
 import { createActivity, createActivityGroup, createUser } from "../../../src/policy/repository.js";
 import { grants } from "../../../src/policy/schema.js";
 import { buildTestApp, type TestApp } from "../../helpers/app.js";
 
-function settings(): Settings {
+function settings(overrides: Record<string, string> = {}): Settings {
   return loadSettings({
     PCT_LOG_LEVEL: "silent",
     PCT_SECRET_KEY: "grants-test-secret",
     PCT_ADMIN_USERNAME: "ben",
     PCT_ADMIN_PASSWORD: "hunter2",
+    ...overrides,
   });
 }
 
@@ -258,5 +260,55 @@ describe("integration grant endpoint", () => {
     const res = await postGrant(overallBody({ surprise: true }));
     expect(res.statusCode).toBe(400);
     expect(res.json().error.code).toBe("validation_error");
+  });
+});
+
+describe("integration grant endpoint — per-token rate limiting (#115)", () => {
+  it("429s POST /api/integrations/grants once the token's window quota is exhausted", async () => {
+    const limited = buildTestApp({
+      appOptions: {
+        settings: settings({
+          PCT_INTEGRATIONS_RATE_LIMIT_MAX: "2",
+          PCT_INTEGRATIONS_RATE_LIMIT_WINDOW_SECONDS: "60",
+        }),
+      },
+    });
+    await limited.app.ready();
+    try {
+      const { secret } = issueIntegrationToken(limited.db, {
+        name: "calendar",
+        scopes: ["grants:write"],
+      });
+      const uid = createUser(limited.db, { displayName: "Alice" }).id;
+      const send = (ref: string) =>
+        limited.app.inject({
+          method: "POST",
+          url: "/api/integrations/grants",
+          headers: { authorization: `Bearer ${secret}` },
+          payload: {
+            user_ref: String(uid),
+            scope: "overall",
+            seconds: 600,
+            expires_at: FUTURE,
+            source_ref: ref,
+          },
+        });
+
+      const first = await send("cal:1");
+      expect(first.statusCode).toBe(201);
+      expect(first.headers["ratelimit-limit"]).toBe("2");
+      expect(first.headers["ratelimit-remaining"]).toBe("1");
+
+      expect((await send("cal:2")).statusCode).toBe(201);
+
+      const third = await send("cal:3");
+      expect(third.statusCode).toBe(429);
+      expect(third.json().error.code).toBe("rate_limited");
+      const retryAfter = Number(third.headers["retry-after"]);
+      expect(retryAfter).toBeGreaterThanOrEqual(1);
+      expect(retryAfter).toBeLessThanOrEqual(60);
+    } finally {
+      await limited.close();
+    }
   });
 });
