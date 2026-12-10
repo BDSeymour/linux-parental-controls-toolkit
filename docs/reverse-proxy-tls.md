@@ -128,9 +128,7 @@ a public port.
 
 All three assume the dashboard container is reachable to the proxy as
 `dashboard:8000` (same Docker network) and that you own a DNS name
-(`parentalcontrols.example.com`) pointing at the proxy. The dashboard
-serves relative and root-absolute paths, so it does not require a
-public-URL environment variable.
+(`parentalcontrols.example.com`) pointing at the proxy.
 
 ### Caddy
 
@@ -173,8 +171,7 @@ services:
     volumes:
       - pct_data:/data
     environment:
-      # Required to sign session cookies; pass via env (Docker secret-file
-      # reading via *_FILE is not implemented for PCT_SECRET_KEY yet).
+      # Required env var to sign session cookies (*_FILE not supported here).
       - PCT_SECRET_KEY=${PCT_SECRET_KEY:?set a long random signing key}
       # ...the rest of your dashboard env (PCT_TRUST_PROXY, AdGuard mode, timezone, etc.)
 

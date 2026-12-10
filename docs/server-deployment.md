@@ -320,13 +320,10 @@ modelled on the AdGuard Home trichotomy above and decided in
 [`docs/adr/0011-server-hosted-upstream-package-mirror.md`](adr/0011-server-hosted-upstream-package-mirror.md)
 (tracking issue #389).
 
-> **Status:** the configuration seam (#391) and the background
-> fetch/refresh job (#392, scheduled via `PCT_TIMEKPR_MIRROR_REFRESH_CRON`)
-> are shipped: in `managed` mode the server fetches and refreshes the
-> `.deb` artifacts into `PCT_TIMEKPR_MIRROR_DIR` on boot and on schedule.
-> The served signed apt index + enrol-time advertisement (#393) and the
-> client-side repo path (#394) land in subsequent Phase-14 slices, so
-> clients do not yet consume the mirror automatically.
+> **Status:** the config seam (#391) and background refresh job (#392,
+> via `PCT_TIMEKPR_MIRROR_REFRESH_CRON`) now fetch `.deb` artifacts into
+> `PCT_TIMEKPR_MIRROR_DIR`. The served apt index + enrol advertisement
+> (#393) and client repo path (#394) are still ahead in Phase 14.
 
 | Mode | What the dashboard does | When to use it |
 |---|---|---|
@@ -414,11 +411,9 @@ services:
       - "8000:8000"          # dashboard UI
       - "53:53/udp"          # AdGuard DNS
       - "53:53/tcp"          # AdGuard DNS
-      # AdGuard's web/REST UI binds 127.0.0.1:<PCT_ADGUARD_ADMIN_PORT> inside
-      # the container (ADR 0009), so only the dashboard reaches it — do not
-      # publish 3000:3000 (nothing listens on the container's external interface).
-      # To inspect AdGuard's own UI, either edit /data/adguard/conf/AdGuardHome.yaml
-      # (with auth configured) or run AdGuard separately in `external` mode.
+      # AdGuard's web/REST UI stays bound to 127.0.0.1:<PCT_ADGUARD_ADMIN_PORT>
+      # for the dashboard only (ADR 0009); do not publish 3000:3000, and use
+      # `external` mode if you want direct browser access to AdGuard's UI.
     volumes:
       - pct_data:/data
     environment:
@@ -528,10 +523,9 @@ failed-attempt limiter" (#235).
   managed tables with this repo's committed drizzle-kit migrations as
   part of that evaluation.
 - Client SSH access uses a single dedicated Ed25519 key generated on first
-  run (see "First-run setup" step 4). Automated one-click key rotation from
-  the dashboard UI is planned but not yet implemented; to rotate the key
-  today, replace the key pair under `/data/secrets/ssh/` and update
-  `authorized_keys` on each enrolled client (or re-enrol).
+  run. One-click rotation from the dashboard UI is not yet implemented; to
+  rotate manually, replace the key pair under `/data/secrets/ssh/` and
+  update `authorized_keys` on each client.
 
 ## Reaching clients over SSH — target selection
 
