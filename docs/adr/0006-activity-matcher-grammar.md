@@ -1,9 +1,9 @@
 # ADR 0006 — Activity matcher grammar
 
 - **Status:** Accepted (2026-06-19)
-- **Issue:** [#178](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/178)
+- **Issue:** [#178](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/178)
 - **Phase:** 5 (usage normalisation). Implements the matcher contract the
-  Activity editor ([#53](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/53)/[#63](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/63))
+  Activity editor ([#53](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/53)/[#63](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/63))
   will write against; builds on the #88 normaliser.
 
 ## Context

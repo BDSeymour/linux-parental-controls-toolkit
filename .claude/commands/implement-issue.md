@@ -59,7 +59,7 @@ project board:
   all closed can still gain new work when something is deliberately pulled
   forward — the label is the ordering, not a claim about what's finished.
 - GitHub's native **"Blocked by"** links and any `decision-needed` label.
-- Roadmap project board: <https://github.com/users/BenSeymourODB/projects/2>.
+- Roadmap project board: <https://github.com/users/BDSeymour/projects/2>.
   The board is the visual tracker; the phase label + roadmap doc are the
   authoritative ordering. If the board has a usable `Status` /
   `Priority` field, prefer it — discover the field/option IDs at runtime
@@ -295,7 +295,7 @@ model). Instruct it to:
    weakened types (`any`, `as` casts, `@ts-ignore`); tests that assert
    too little; tamper-resistance scope creep.
 3. Post comments via the GitHub MCP review tools or
-   `gh api repos/BenSeymourODB/linux-parental-controls-toolkit/pulls/<num>/comments`,
+   `gh api repos/BDSeymour/linux-parental-controls-toolkit/pulls/<num>/comments`,
    or return them verbatim for you to post — do not paraphrase.
 
 ## 11. Address review
@@ -329,7 +329,7 @@ runtime rather than hardcoding them — they are unique per project:
 
 ```bash
 gh api graphql -f query='
-{ user(login: "BenSeymourODB") { projectV2(number: 2) {
+{ user(login: "BDSeymour") { projectV2(number: 2) {
   id
   fields(first: 50) { nodes {
     ... on ProjectV2SingleSelectField { id name options { id name } }
