@@ -40,6 +40,14 @@ vi.mock("$lib/api/user-groups", () => ({
   removeUserFromGroup: vi.fn(),
 }));
 
+// Stub PIN status calls so the CRUD smoke test stays isolated from PIN APIs.
+vi.mock("$lib/api/user-pins", () => ({
+  USER_PIN_PATTERN: /^\d{4,10}$/,
+  getUserPinStatus: () => Promise.resolve({ pinSet: false }),
+  setUserPin: vi.fn(),
+  clearUserPin: vi.fn(),
+}));
+
 const { default: UsersView } = await import("../../src/lib/views/UsersView.svelte");
 
 function user(overrides: Partial<UserResponse> = {}): UserResponse {
