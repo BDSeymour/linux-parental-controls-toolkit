@@ -431,23 +431,84 @@ pct_baseline_configure_timekpr() {
 
 # --- unprivileged per-user home file helpers (#351 parity) ------------------
 #
-# SECURITY: Never write directly as root into a supervised (child) user's home
-# directory, and never run root `chown -R` over `~/.config`. A child controls
-# their own `$HOME` and could plant a symlink (e.g. `~/.config/systemd/user ->
-# /etc` or `aw-server.service -> /etc/cron.d/pwn`) to trick a root-run
-# install/re-run into overwriting or chowning root-owned files (mirrors #351).
-#
-# Two defences, applied together:
-#   1. Drop privileges to `$user` via `sudo -u "$user"` for every mkdir/write/
-#      symlink operation inside `$HOME`, so kernel DAC confines any access to
-#      paths `$user` already owns — and created files inherit `$user`'s owner
-#      without any root `chown`.
-#   2. Explicitly reject symlinks at every path component below `$home` (and at
-#      the target/parent itself), then stage via `mktemp` + atomic `mv -f`.
-#
-# When `$user` is empty (direct unit-test invocation of helper functions without
-# a user account), the same symlink-checked atomic write runs as the current
-# unprivileged user.
+# Never write as root into a supervised user's `$HOME` or run root `chown -R`:
+# drop privileges via `sudo -u "$user"` (when `$user` is non-empty), normalize
+# `$home` and reject symlinks at `$home` and every component down to the target,
+# then publish atomically (`mktemp` + `mv -Tf` or `ln -sfT`).
+pct_run_user_path_op() {
+  local user="$1" mode="$2" check_path="$3" home="$4"
+  shift 4
+
+  local helper
+  IFS= read -r -d '' helper <<'PCT_USER_PATH_OP_EOF' || true
+set -euo pipefail
+mode="$1"
+check_path="$2"
+base="$3"
+shift 3
+
+while [ "${#base}" -gt 1 ] && [[ "$base" == */ ]]; do
+  base="${base%/}"
+done
+if [ -n "$base" ]; then
+  if [ -L "$base" ]; then
+    printf 'pct: [error] refusing to follow symlink: %s\n' "$base" >&2
+    exit 1
+  fi
+  if [[ "$check_path" == "${base}/"* ]]; then
+    rel="${check_path#"${base}/"}"
+    cur="$base"
+    IFS=/ read -ra parts <<<"$rel"
+    for part in "${parts[@]}"; do
+      [ -n "$part" ] || continue
+      cur="${cur}/${part}"
+      if [ -L "$cur" ]; then
+        printf 'pct: [error] refusing to follow symlink: %s\n' "$cur" >&2
+        exit 1
+      fi
+    done
+  fi
+fi
+parent="$(dirname "$check_path")"
+if [ -L "$parent" ]; then
+  printf 'pct: [error] refusing to follow symlink: %s\n' "$parent" >&2
+  exit 1
+fi
+if [ -L "$check_path" ]; then
+  printf 'pct: [error] refusing to follow symlink: %s\n' "$check_path" >&2
+  exit 1
+fi
+
+case "$mode" in
+write)
+  mkdir -p "$parent"
+  tmp="$(mktemp "${parent}/.pct-tmp.XXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
+  cat >"$tmp"
+  chmod 0644 "$tmp"
+  mv -Tf "$tmp" "$check_path"
+  trap - EXIT
+  ;;
+symlink)
+  link_path="$1"
+  target="$2"
+  mkdir -p "$check_path"
+  ln -sfT "$target" "$link_path"
+  ;;
+*)
+  printf 'pct: [error] unknown user path op: %s\n' "$mode" >&2
+  exit 2
+  ;;
+esac
+PCT_USER_PATH_OP_EOF
+
+  if [ -n "$user" ]; then
+    "$PCT_SUDO" -u "$user" -- bash -c "$helper" _ "$mode" "$check_path" "$home" "$@"
+  else
+    bash -c "$helper" _ "$mode" "$check_path" "$home" "$@"
+  fi
+}
+
 pct_write_user_file() {
   local user="$1" dest="$2" home="${3:-}"
   if pct_is_dry_run; then
@@ -459,54 +520,11 @@ pct_write_user_file() {
     cat >/dev/null
     return 0
   fi
-
-  local helper
-  IFS= read -r -d '' helper <<'PCT_USER_WRITE_EOF' || true
-set -euo pipefail
-dest="$1"
-base="${2:-}"
-if [ -n "$base" ] && [[ "$dest" == "${base}/"* ]]; then
-  rel="${dest#"${base}/"}"
-  cur="$base"
-  IFS=/ read -ra parts <<<"$rel"
-  for part in "${parts[@]}"; do
-    [ -n "$part" ] || continue
-    cur="${cur}/${part}"
-    if [ -L "$cur" ]; then
-      printf 'pct: [error] refusing to follow symlink: %s\n' "$cur" >&2
-      exit 1
-    fi
-  done
-fi
-dir="$(dirname "$dest")"
-if [ -L "$dir" ]; then
-  printf 'pct: [error] refusing to follow symlink: %s\n' "$dir" >&2
-  exit 1
-fi
-if [ -L "$dest" ]; then
-  printf 'pct: [error] refusing to follow symlink: %s\n' "$dest" >&2
-  exit 1
-fi
-mkdir -p "$dir"
-tmp="$(mktemp "${dir}/.pct-tmp.XXXXXX")"
-trap 'rm -f "$tmp"' EXIT
-cat >"$tmp"
-chmod 0644 "$tmp"
-mv -f "$tmp" "$dest"
-trap - EXIT
-PCT_USER_WRITE_EOF
-
-  if [ -n "$user" ]; then
-    "$PCT_SUDO" -u "$user" -- bash -c "$helper" _ "$dest" "$home"
-  else
-    bash -c "$helper" _ "$dest" "$home"
-  fi
+  pct_run_user_path_op "$user" write "$dest" "$home"
 }
 
-# Create a `default.target.wants/<svc>.service -> ../<svc>.service` enable
-# symlink as `$user` when no systemd --user bus is available yet (e.g. fresh
-# install for a user who has never logged in). Same privilege-drop + symlink
-# component checks as pct_write_user_file so root never touches `$HOME`.
+# Create `default.target.wants/<svc>.service -> ../<svc>.service` as `$user`
+# when no systemd --user bus is available yet (fresh user not logged in).
 pct_aw_enable_unit_symlink() {
   local user="$1" home="$2" svc="$3"
   local wants_dir="${home}/.config/systemd/user/default.target.wants"
@@ -514,44 +532,11 @@ pct_aw_enable_unit_symlink() {
   local target="../${svc}.service"
 
   if pct_is_dry_run; then
-    printf '%s %s -u %s ln -sfn %s %s\n' \
+    printf '%s %s -u %s ln -sfT %s %s\n' \
       "$PCT_DRYRUN_PREFIX" "$PCT_SUDO" "$user" "$target" "$link_path" >&2
     return 0
   fi
-
-  local helper
-  IFS= read -r -d '' helper <<'PCT_USER_SYMLINK_EOF' || true
-set -euo pipefail
-wants_dir="$1"
-link_path="$2"
-target="$3"
-base="${4:-}"
-if [ -n "$base" ] && [[ "$wants_dir" == "${base}/"* ]]; then
-  rel="${wants_dir#"${base}/"}"
-  cur="$base"
-  IFS=/ read -ra parts <<<"$rel"
-  for part in "${parts[@]}"; do
-    [ -n "$part" ] || continue
-    cur="${cur}/${part}"
-    if [ -L "$cur" ]; then
-      printf 'pct: [error] refusing to follow symlink: %s\n' "$cur" >&2
-      exit 1
-    fi
-  done
-fi
-if [ -L "$wants_dir" ]; then
-  printf 'pct: [error] refusing to follow symlink: %s\n' "$wants_dir" >&2
-  exit 1
-fi
-mkdir -p "$wants_dir"
-ln -sfn "$target" "$link_path"
-PCT_USER_SYMLINK_EOF
-
-  if [ -n "$user" ]; then
-    "$PCT_SUDO" -u "$user" -- bash -c "$helper" _ "$wants_dir" "$link_path" "$target" "$home"
-  else
-    bash -c "$helper" _ "$wants_dir" "$link_path" "$target" "$home"
-  fi
+  pct_run_user_path_op "$user" symlink "$wants_dir" "$home" "$link_path" "$target"
 }
 
 # Wait briefly for a user's systemd runtime D-Bus socket to appear after
@@ -650,66 +635,41 @@ WantedBy=default.target
 EOF
 }
 
-# Enable (and for display-independent aw-server, start) the ActivityWatch
-# `systemd --user` units for one supervised user.
-#
-# `loginctl enable-linger` starts `user@<uid>.service` asynchronously, and on a
-# fresh install for a user who has never logged in yet `/run/user/<uid>/bus` may
-# not exist immediately (or at all on a container/headless host). Running
-# `systemctl --user` without a bus aborts under `set -e`, and enabling without
-# `--now` leaves `aw-server` stopped so `self-test.sh` fails `:5600`.
-#
-# Strategy:
-#   - Wait briefly for `/run/user/<uid>/bus` after `enable-linger`.
-#   - When the user bus is available: `daemon-reload`, `enable --now aw-server`
-#     (display-independent), and `enable` the two desktop watchers. Any
-#     unexpected bus failure falls back to enable symlinks with a warning.
-#   - When no user bus exists yet: create the standard `default.target.wants/`
-#     enable symlinks as `$user` and emit a non-fatal notice (the units will
-#     start automatically on the user's first login or reboot).
+# Enable lingering and ActivityWatch `systemd --user` units for one user.
+# Waits briefly for `/run/user/<uid>/bus` after `enable-linger`, starts the
+# display-independent `aw-server` (`enable --now`) and enables the desktop
+# watchers when the bus answers, or falls back non-fatally to enable symlinks.
 pct_aw_enable_user_units() {
   local user="$1" home="$2" uid="$3"
-  local runtime_dir="${PCT_RUN_USER_DIR}/${uid}"
+  local eff_uid="$uid"
+  pct_is_dry_run && eff_uid="${uid:-<uid>}"
+  local runtime_dir="${PCT_RUN_USER_DIR}/${eff_uid}"
   local bus_path="${runtime_dir}/bus"
+  local uctl=("$PCT_SUDO" -u "$user" env
+    "XDG_RUNTIME_DIR=${runtime_dir}"
+    "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}"
+    "$PCT_SYSTEMCTL" --user)
   local svc
 
   pct_run "$PCT_LOGINCTL" enable-linger "$user"
 
   if pct_is_dry_run; then
-    pct_run "$PCT_SUDO" -u "$user" env \
-      "XDG_RUNTIME_DIR=${runtime_dir}" \
-      "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
-      "$PCT_SYSTEMCTL" --user daemon-reload
-    pct_run "$PCT_SUDO" -u "$user" env \
-      "XDG_RUNTIME_DIR=${runtime_dir}" \
-      "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
-      "$PCT_SYSTEMCTL" --user enable --now aw-server.service
+    pct_run "${uctl[@]}" daemon-reload
+    pct_run "${uctl[@]}" enable --now aw-server.service
     for svc in aw-watcher-afk aw-watcher-window; do
-      pct_run "$PCT_SUDO" -u "$user" env \
-        "XDG_RUNTIME_DIR=${runtime_dir}" \
-        "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
-        "$PCT_SYSTEMCTL" --user enable "${svc}.service"
+      pct_run "${uctl[@]}" enable "${svc}.service"
     done
     return 0
   fi
 
   if [ -n "$uid" ] && pct_wait_for_user_bus "$bus_path"; then
-    if "$PCT_SUDO" -u "$user" env \
-      "XDG_RUNTIME_DIR=${runtime_dir}" \
-      "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
-      "$PCT_SYSTEMCTL" --user daemon-reload; then
-      if ! "$PCT_SUDO" -u "$user" env \
-        "XDG_RUNTIME_DIR=${runtime_dir}" \
-        "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
-        "$PCT_SYSTEMCTL" --user enable --now aw-server.service; then
+    if "${uctl[@]}" daemon-reload; then
+      if ! "${uctl[@]}" enable --now aw-server.service; then
         pct_warn "could not start aw-server.service for '${user}' via user bus; falling back to enable symlink"
         pct_aw_enable_unit_symlink "$user" "$home" "aw-server"
       fi
       for svc in aw-watcher-afk aw-watcher-window; do
-        if ! "$PCT_SUDO" -u "$user" env \
-          "XDG_RUNTIME_DIR=${runtime_dir}" \
-          "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
-          "$PCT_SYSTEMCTL" --user enable "${svc}.service"; then
+        if ! "${uctl[@]}" enable "${svc}.service"; then
           pct_warn "could not enable ${svc}.service for '${user}' via user bus; falling back to enable symlink"
           pct_aw_enable_unit_symlink "$user" "$home" "$svc"
         fi

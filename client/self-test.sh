@@ -83,9 +83,11 @@ PCT_E2GUARDIAN_SERVICE="${PCT_E2GUARDIAN_SERVICE:-e2guardian.service}"
 # ~/.config/autostart), kept in step with install-baseline-tools.sh (#268).
 PCT_TIMEKPR_CLIENT_DESKTOP="${PCT_TIMEKPR_CLIENT_DESKTOP:-timekpr-client.desktop}"
 
-# aw-server loopback bind (kept in step with install-baseline-tools.sh).
+# aw-server loopback bind + bounded startup retry (kept in step with install-baseline-tools.sh).
 AW_HOST="${AW_HOST:-127.0.0.1}"
 AW_PORT="${AW_PORT:-5600}"
+PCT_AW_PROBE_ATTEMPTS="${PCT_AW_PROBE_ATTEMPTS:-5}"
+PCT_AW_PROBE_DELAY="${PCT_AW_PROBE_DELAY:-1}"
 
 # Where install-client.sh (#76) persists the per-client enrolment record.
 PCT_STATE_DIR="${PCT_STATE_DIR:-/etc/pct}"
@@ -280,37 +282,34 @@ pct_selftest_timekpr_client_autostart() {
 }
 
 # 7. aw-server is reachable on loopback and returns buckets.
-#
-# On a fresh install where the supervised user has never logged in yet (no
-# active `/run/user/<uid>/bus` session) or the user unit is enabled with linger
-# but not yet active, `aw-server` may not be listening on :5600 yet even though
-# the baseline succeeded. When EVERY supervised user has `aw-server.service`
-# installed + enabled + linger enabled and none has a crashed (`failed`) or
-# broken-while-active unit, report a clear diagnostic warning instead of failing
-# the whole Alpha-1 install. Missing units/linger, a `failed` unit, or a
-# non-JSON response still fail loudly.
+# Retries briefly to ride out `Type=simple` startup lag. When unreachable solely
+# because every supervised user has `aw-server.service` installed + enabled +
+# lingered and awaits a session (or is inactive/activating), warns instead of
+# failing; missing units/linger, dangling/masked links, or failed units still fail.
 pct_selftest_aw_server() {
   local desc="aw-server reachable on ${AW_HOST}:${AW_PORT}"
   pct_selftest_preview "$desc" && return 0
 
   local url="http://${AW_HOST}:${AW_PORT}/api/0/buckets/"
-  local body
-  if body="$("$PCT_CURL" --fail --silent --show-error --max-time 5 "$url" 2>/dev/null)"; then
-    # The buckets endpoint returns a JSON object (`{}` when empty is still valid).
-    case "$(printf '%s' "$body" | tr -d '[:space:]')" in
-    '{'*)
-      pct_selftest_pass "$desc"
-      ;;
-    *)
-      pct_selftest_fail "$desc" "unexpected (non-JSON) response from ${url}"
-      ;;
-    esac
-    return 0
-  fi
+  local body="" attempt=1
+  while :; do
+    if body="$("$PCT_CURL" --fail --silent --show-error --max-time 5 "$url" 2>/dev/null)"; then
+      # The buckets endpoint returns a JSON object (`{}` when empty is still valid).
+      case "$(printf '%s' "$body" | tr -d '[:space:]')" in
+      '{'*)
+        pct_selftest_pass "$desc"
+        ;;
+      *)
+        pct_selftest_fail "$desc" "unexpected (non-JSON) response from ${url}"
+        ;;
+      esac
+      return 0
+    fi
+    [ "$attempt" -ge "$PCT_AW_PROBE_ATTEMPTS" ] && break
+    sleep "$PCT_AW_PROBE_DELAY"
+    attempt=$((attempt + 1))
+  done
 
-  # Not reachable on loopback — check whether it is strictly because the
-  # supervised user(s) have aw-server enabled with linger and have not started
-  # a user session yet (or the unit is still inactive/activating).
   if [ "$#" -gt 0 ]; then
     local user passwd_line uid home unit_file wants_link linger_file bus_path state
     local all_configured=1 any_bad=0
@@ -325,15 +324,13 @@ pct_selftest_aw_server() {
       wants_link="${home}/.config/systemd/user/default.target.wants/aw-server.service"
       linger_file="${PCT_LINGER_DIR}/${user}"
 
-      if [ ! -f "$unit_file" ] ||
-        { [ ! -L "$wants_link" ] && [ ! -f "$wants_link" ]; } ||
-        [ ! -f "$linger_file" ]; then
+      if [ -z "$uid" ] || [ ! -f "$unit_file" ] || [ ! -f "$wants_link" ] || [ ! -f "$linger_file" ]; then
         all_configured=0
         break
       fi
 
       bus_path="${PCT_RUN_USER_DIR}/${uid}/bus"
-      if [ -z "$uid" ] || [ ! -S "$bus_path" ]; then
+      if [ ! -S "$bus_path" ]; then
         pending_reasons+=("${user}: no active user session yet")
       else
         state="$("$PCT_SUDO" -u "$user" env \
@@ -352,11 +349,9 @@ pct_selftest_aw_server() {
     done
 
     if [ "$all_configured" -eq 1 ] && [ "$any_bad" -eq 0 ] && [ "${#pending_reasons[@]}" -gt 0 ]; then
-      local summary="" reason sep=""
-      for reason in "${pending_reasons[@]}"; do
-        summary="${summary}${sep}${reason}"
-        sep=", "
-      done
+      local summary
+      printf -v summary '%s, ' "${pending_reasons[@]}"
+      summary="${summary%, }"
       pct_selftest_warn "$desc" \
         "not yet listening on ${AW_HOST}:${AW_PORT} — aw-server.service is enabled with linger (${summary}); it will start automatically on the user's next login or reboot"
       return 0

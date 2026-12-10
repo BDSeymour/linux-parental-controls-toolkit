@@ -201,6 +201,16 @@ plan_strict() {
   [[ "$output" == *"SSH key is not authorized for customagent"* ]]
 }
 
+@test "--ssh-user rejects root and malformed usernames" {
+  ok_args --ssh-user root
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"invalid --ssh-user"* ]]
+
+  ok_args --ssh-user 'bad"user'
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"invalid --ssh-user"* ]]
+}
+
 @test "--ssh-user propagates PCT_AGENT_USER to provision-agent-user, authorize_key, and self-test (real wiring)" {
   local rec="${TMP}/ssh-user-rec"
   local fake_selftest="${TMP}/fake-selftest.sh"
@@ -284,13 +294,17 @@ EOS
   [[ "$output" != *':"2guardian"'* ]]
 }
 
-@test "detects componentVersions.activitywatch from AW_PREFIX/.pct-aw-version" {
-  mkdir -p "$AW_PREFIX"
-  printf 'v0.13.2\n' >"${AW_PREFIX}/.pct-aw-version"
+disable_non_aw_probes() {
   export PCT_DPKG_QUERY=pct-no-such-binary
   export PCT_TIMEKPRA=pct-no-such-binary
   export PCT_E2GUARDIAN=pct-no-such-binary
-  export PCT_AWSERVER=pct-no-such-binary
+  unset PCT_AWSERVER
+}
+
+@test "detects componentVersions.activitywatch from AW_PREFIX/.pct-aw-version" {
+  mkdir -p "$AW_PREFIX"
+  printf 'v0.13.2\n' >"${AW_PREFIX}/.pct-aw-version"
+  disable_non_aw_probes
   ok_args
   [ "$status" -eq 0 ]
   [[ "$output" == *'"componentVersions":{"activitywatch":"0.13.2"}'* ]]
@@ -301,22 +315,19 @@ EOS
   mkdir -p "$(dirname "$aw_bin")"
   printf '#!/usr/bin/env bash\necho "aw-server-rust 0.13.2"\n' >"$aw_bin"
   chmod +x "$aw_bin"
-  export PCT_DPKG_QUERY=pct-no-such-binary
-  export PCT_TIMEKPRA=pct-no-such-binary
-  export PCT_E2GUARDIAN=pct-no-such-binary
-  export PCT_AWSERVER=pct-no-such-binary
+  disable_non_aw_probes
   ok_args
   [ "$status" -eq 0 ]
   [[ "$output" == *'"componentVersions":{"activitywatch":"0.13.2"}'* ]]
 }
 
-@test "falls back to PCT_AWSERVER on PATH when AW_PREFIX has no stamp or binary" {
+@test "explicit PCT_AWSERVER overrides AW_PREFIX stamp and binary" {
+  mkdir -p "$AW_PREFIX"
+  printf 'v0.13.2\n' >"${AW_PREFIX}/.pct-aw-version"
   local aw_stub="${TMP}/aw-server-stub"
   printf '#!/usr/bin/env bash\necho "aw-server 0.14.0"\n' >"$aw_stub"
   chmod +x "$aw_stub"
-  export PCT_DPKG_QUERY=pct-no-such-binary
-  export PCT_TIMEKPRA=pct-no-such-binary
-  export PCT_E2GUARDIAN=pct-no-such-binary
+  disable_non_aw_probes
   export PCT_AWSERVER="$aw_stub"
   ok_args
   [ "$status" -eq 0 ]

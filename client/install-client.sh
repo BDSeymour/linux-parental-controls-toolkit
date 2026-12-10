@@ -267,51 +267,30 @@ pct_orch_detect_agent_version() {
     -W -f='${Version}' "$PCT_AGENT_PACKAGE"
 }
 
-# Detect the installed ActivityWatch version. Baseline installs extract the
-# release bundle under `${AW_PREFIX}` (default `/opt/activitywatch`) with a
-# `.pct-aw-version` stamp and `activitywatch/aw-server-rust/aw-server-rust`
-# binary — neither `aw-server` nor `aw-server-rust` is placed on `$PATH`.
-# Order: explicit override -> `.pct-aw-version` stamp -> installed
-# `aw-server-rust` binary -> explicit `$PCT_AWSERVER` (or `aw-server-rust` /
-# `aw-server` on `$PATH`). Always succeeds (empty string if undetected).
+# Detect ActivityWatch version: PCT_ACTIVITYWATCH_VERSION -> PCT_AWSERVER ->
+# AW_PREFIX (.pct-aw-version or aw-server-rust) -> aw-server-rust/aw-server on
+# PATH. Always succeeds (empty string if undetected).
 pct_orch_detect_activitywatch_version() {
   if [ -n "$PCT_ACTIVITYWATCH_VERSION" ]; then
     printf '%s' "$PCT_ACTIVITYWATCH_VERSION" | pct_orch_version_token
     return 0
   fi
-  local prefix="${AW_PREFIX:-/opt/activitywatch}"
-  local stamp="${prefix}/.pct-aw-version"
-  local ver=""
-  if [ -r "$stamp" ]; then
-    ver="$(pct_orch_version_token <"$stamp" || true)"
-    if [ -n "$ver" ]; then
-      printf '%s' "$ver"
-      return 0
-    fi
-  fi
-  local installed_bin="${prefix}/activitywatch/aw-server-rust/aw-server-rust"
-  if [ -x "$installed_bin" ]; then
-    ver="$("$installed_bin" --version 2>/dev/null | pct_orch_version_token || true)"
-    if [ -n "$ver" ]; then
-      printf '%s' "$ver"
-      return 0
-    fi
-  fi
   if [ -n "${PCT_AWSERVER:-}" ]; then
     pct_orch_detect_version "" "$PCT_AWSERVER" --version
     return 0
   fi
-  local bin
-  for bin in aw-server-rust aw-server; do
-    if command -v "$bin" >/dev/null 2>&1; then
+  local prefix="${AW_PREFIX:-/opt/activitywatch}"
+  local stamp="${prefix}/.pct-aw-version"
+  local ver=""
+  [ -r "$stamp" ] && ver="$(pct_orch_version_token <"$stamp" || true)"
+  if [ -z "$ver" ]; then
+    local bin
+    for bin in "${prefix}/activitywatch/aw-server-rust/aw-server-rust" aw-server-rust aw-server; do
       ver="$(pct_orch_detect_version "" "$bin" --version)"
-      if [ -n "$ver" ]; then
-        printf '%s' "$ver"
-        return 0
-      fi
-    fi
-  done
-  return 0
+      [ -n "$ver" ] && break
+    done
+  fi
+  printf '%s' "$ver"
 }
 
 # The componentVersions JSON object for the managed tools, or the empty string
@@ -855,6 +834,11 @@ pct_orch_main() {
       ;;
     esac
   done
+
+  if [[ ! "$ssh_user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || [ "$ssh_user" = "root" ]; then
+    pct_err "invalid --ssh-user '${ssh_user}' (must be a non-root Linux username matching [a-z_][a-z0-9_-]{0,31})"
+    return 2
+  fi
 
   # Surface the skip-enrol and ssh-user decisions (flag or env) to
   # pct_install_client and any sourced/subprocess helpers.
