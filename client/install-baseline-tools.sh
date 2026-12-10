@@ -62,6 +62,13 @@ AW_PREFIX="${AW_PREFIX:-/opt/activitywatch}"
 AW_HOST="${AW_HOST:-127.0.0.1}"
 AW_PORT="${AW_PORT:-5600}"
 
+# Set to 1 by pct_baseline_install_activitywatch when it replaces a *different*
+# previously-installed AW version (a genuine upgrade). The configure step reads
+# it to decide whether the running per-user units need a restart to pick up the
+# new binaries. A first install (no prior version) and a same-version no-op
+# re-run both leave it 0 — see #347.
+PCT_AW_VERSION_CHANGED=0
+
 # timekpr-next now ships in the Debian/Ubuntu repositories, so by default we
 # install it straight from the distro (a plain `apt-get install timekpr-next`,
 # no external repository). The upstream PPA is kept as an opt-in fallback for
@@ -345,11 +352,24 @@ pct_baseline_configure_sshd() {
 # --- step: ActivityWatch upstream bundle -----------------------------------
 
 pct_baseline_install_activitywatch() {
+  PCT_AW_VERSION_CHANGED=0
   pct_step "Install ActivityWatch ${AW_VERSION} (upstream release bundle)"
   local stamp="${AW_PREFIX}/.pct-aw-version"
-  if [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$AW_VERSION" ]; then
+  local prev=""
+  [ -f "$stamp" ] && prev="$(cat "$stamp" 2>/dev/null || true)"
+  if [ "$prev" = "$AW_VERSION" ]; then
     pct_ok "ActivityWatch ${AW_VERSION} already installed at ${AW_PREFIX}"
     return 0
+  fi
+
+  # A *different* previously-installed version means this is an upgrade: the new
+  # binaries land at ${AW_PREFIX} but the running per-user units still execute the
+  # old ones until restarted. Signal the configure step to bounce them (#347). A
+  # first install (no prior version) does not need this — its units are freshly
+  # enabled and start clean on the user's next login.
+  if [ -n "$prev" ]; then
+    PCT_AW_VERSION_CHANGED=1
+    pct_log "ActivityWatch upgrade detected (${prev} -> ${AW_VERSION})"
   fi
 
   # The pinned upstream bundle is x86_64-only; fail loudly rather than 404 on a
@@ -635,6 +655,35 @@ WantedBy=default.target
 EOF
 }
 
+# Best-effort `try-restart` of a supervised user's active ActivityWatch
+# `systemd --user` units on upgrade (#347). Skips when no `--user` bus socket
+# exists (new binaries take effect on next login); unit errors warn only.
+pct_aw_restart_user_units() {
+  local user="$1" uid="$2"
+  if pct_is_dry_run; then
+    printf '%s ActivityWatch upgraded: try-restart the aw-server/aw-watcher-* --user units for %s (only if their session is reachable)\n' \
+      "$PCT_DRYRUN_PREFIX" "$user" >&2
+    return 0
+  fi
+  local runtime="${PCT_RUN_USER_DIR}/${uid}"
+  local bus_path="${runtime}/bus"
+  if [ -z "$uid" ] || [ ! -S "$bus_path" ]; then
+    pct_log "user ${user}'s systemd --user bus is absent; upgraded ActivityWatch takes effect on next login"
+    return 0
+  fi
+  pct_log "ActivityWatch upgraded; restarting ${user}'s active --user units to apply"
+  local svc
+  for svc in aw-server aw-watcher-afk aw-watcher-window; do
+    # Warn-and-continue: a single unit failing to bounce must not abort the
+    # reconcile under `set -e` — the upgrade is picked up on next login.
+    "$PCT_SUDO" -u "$user" env \
+      "XDG_RUNTIME_DIR=${runtime}" \
+      "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
+      "$PCT_SYSTEMCTL" --user try-restart "${svc}.service" ||
+      pct_warn "could not restart ${user}'s ${svc}.service; it will pick up the ActivityWatch upgrade on next login"
+  done
+}
+
 # Enable lingering and ActivityWatch `systemd --user` units for one user.
 # Waits briefly for `/run/user/<uid>/bus` after `enable-linger`, starts the
 # display-independent `aw-server` (`enable --now`) and enables the desktop
@@ -733,6 +782,12 @@ EOF
     # user's systemd bus is available, or falling back to enable symlinks when
     # the user has never logged in yet).
     pct_aw_enable_user_units "$user" "$home" "$uid"
+
+    # On an upgrade re-run the units above are already enabled and running the
+    # OLD binary; restart them so the just-installed version takes effect (#347).
+    if [ "${PCT_AW_VERSION_CHANGED:-0}" = "1" ]; then
+      pct_aw_restart_user_units "$user" "$uid"
+    fi
   done
 }
 
