@@ -75,14 +75,22 @@ export function registerUserRoutes(scope: FastifyInstance, push: PolicyPushStub)
     "/users/:id",
     { ...guard, schema: { params: idParamsSchema } },
     async (request, reply) => {
-      // Resolve the affected clients before deleting — the links cascade away
-      // with the user.
-      const clientIds = repo.listUserClientIds(scope.db, request.params.id);
+      // Resolve the affected links before deleting — the links cascade away
+      // with the user, and the live executor needs each link's OS username to
+      // unmanage stale timekpra limits on every linked client.
+      const links = repo.listUserLinks(scope.db, request.params.id);
       assertRemoved(
         repo.deleteUser(scope.db, request.params.id),
         `User ${request.params.id} not found`,
       );
-      push.push(userPushCommands("user.deleted", request.params.id, clientIds, {}));
+      push.push(
+        links.map((link) => ({
+          clientId: link.clientId,
+          userId: request.params.id,
+          reason: "user.deleted",
+          detail: { osUsername: link.osUsername, osUserRef: link.osUserRef },
+        })),
+      );
       return reply.code(204).send();
     },
   );

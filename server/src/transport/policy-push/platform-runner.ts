@@ -72,8 +72,8 @@ export interface PolicyUnmanageContext {
   readonly client: ClientRow;
   /** The OS account to lift limits from (captured before the link cascaded away). */
   readonly username: string;
-  /** The affected supervised user's id (audit attribution). */
-  readonly userId: number;
+  /** The affected supervised user's id, or `null` when the user row was deleted (audit attribution). */
+  readonly userId: number | null;
   /** The mutation reason that triggered the push (audit attribution). */
   readonly reason: string;
 }
@@ -89,7 +89,7 @@ export interface PlatformPolicyRunner {
   readonly platform: Platform;
   /** Push the resolved effective policy to the client. */
   enforce(ctx: PolicyEnforcementContext): Promise<void>;
-  /** Lift the account's enforcement back to unrestricted after an unlink (#253). */
+  /** Lift the account's enforcement back to unrestricted after an unlink (#253) or user deletion. */
   unmanage(ctx: PolicyUnmanageContext): Promise<void>;
 }
 

@@ -245,6 +245,59 @@ describe("AdGuardManagedSupervisor.stop", () => {
     expect(sup.status.state).toBe("stopped");
   });
 
+  it("does not invoke SIGKILL after a clean SIGTERM exit even when stopTimeoutMs elapses", async () => {
+    const { spawn, procs } = fakeSpawn();
+    let resolveDelay: () => void = () => undefined;
+    let capturedSignal: AbortSignal | undefined;
+    const sup = createAdGuardManagedSupervisor(CONFIG, {
+      acquire: okAcquire,
+      writeSeedConfig: () => true,
+      spawn,
+      delay: (_ms, signal) => {
+        capturedSignal = signal;
+        return new Promise<void>((resolve) => {
+          resolveDelay = resolve;
+        });
+      },
+    });
+
+    await sup.bootstrap();
+    const stopping = sup.stop();
+    only(procs, 0).triggerExit(0, "SIGTERM");
+    await stopping;
+
+    expect(capturedSignal?.aborted).toBe(true);
+    // Even if a delay resolves after exit, SIGKILL must never fire.
+    resolveDelay();
+    await flush();
+    expect(only(procs, 0).kills).toEqual(["SIGTERM"]);
+    expect(sup.status.state).toBe("stopped");
+  });
+
+  it("cancels the real stop grace timer on clean SIGTERM exit", async () => {
+    vi.useFakeTimers();
+    try {
+      const { spawn, procs } = fakeSpawn();
+      const sup = createAdGuardManagedSupervisor(CONFIG, {
+        acquire: okAcquire,
+        writeSeedConfig: () => true,
+        spawn,
+        stopTimeoutMs: 10_000,
+      });
+
+      await sup.bootstrap();
+      const stopping = sup.stop();
+      only(procs, 0).triggerExit(0, "SIGTERM");
+      await stopping;
+
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(only(procs, 0).kills).toEqual(["SIGTERM"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("escalates to SIGKILL when the child ignores SIGTERM", async () => {
     const { spawn, procs } = fakeSpawn();
     const sup = createAdGuardManagedSupervisor(CONFIG, {

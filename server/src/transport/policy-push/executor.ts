@@ -30,11 +30,12 @@
  *   a user-scoped edit for a user since unlinked from this client: there is
  *   nothing left to enforce here.
  *
- * **Unmanage branch** (#253): a `link.deleted` action whose `detail` carries the
- * `os_username` the route captured before the link cascaded away. The link row
- * is gone, but the dashboard still owes the client one push — the runner pushes
- * the fully-unrestricted config (`unmanage`) so a now-unlinked account isn't left
- * enforced by whatever limits/allowed-hours were last pushed.
+ * **Unmanage branch** (#253): a `link.deleted` or `user.deleted` action whose
+ * `detail` carries the `os_username` the route captured before the link row
+ * cascaded away. The link row is gone, but the dashboard still owes the client
+ * one push — the runner pushes the fully-unrestricted config (`unmanage`) so a
+ * now-unlinked or deleted account isn't left enforced by whatever
+ * limits/allowed-hours were last pushed.
  *
  * Errors from the selected runner propagate unchanged so the queue classifies
  * them: an `SshUnreachableError`/timeout (retriable) keeps the action queued for
@@ -54,14 +55,15 @@ import type { ActionExecutor, QueuedAction } from "../queue/types.js";
 import { policyPushPayloadSchema } from "./payload.js";
 import type { PlatformRunnerRegistry } from "./platform-runner.js";
 
-/** The push reason that marks an explicit user↔client unlink (#253). */
-const LINK_DELETED_REASON = "link.deleted";
+/** Push reasons where a deleted link/user still owes an `unmanage` push (#253). */
+const UNMANAGE_REASONS = new Set(["link.deleted", "user.deleted"]);
 
 /**
- * The `link.deleted` detail the route attaches: the OS account name captured
- * before the link row cascaded away. Validated here because a queued payload is
- * external-at-rest (`CLAUDE.md` → "Validate all external input"); a row without
- * a usable name skips the unmanage push rather than throwing.
+ * The `link.deleted` / `user.deleted` detail the route attaches: the OS account
+ * name captured before the link row cascaded away. Validated here because a
+ * queued payload is external-at-rest (`CLAUDE.md` → "Validate all external
+ * input"); a row without a usable name skips the unmanage push rather than
+ * throwing.
  */
 const unlinkDetailSchema = z.object({ osUsername: z.string().min(1) });
 
@@ -127,14 +129,22 @@ export function createPolicyPushExecutor(options: PolicyPushExecutorOptions): Ac
     // Resolve the supervised account on this client.
     const link = listUserLinks(db, userId).find((l) => l.clientId === action.clientId);
     if (link === undefined) {
-      // The link is gone. An explicit unlink (`link.deleted`) still owes the
-      // client one *unmanage* push: lift this user's limits back to unrestricted,
-      // using the username the route captured before the row cascaded away
-      // (#253). Any other missing-link case has nothing to do.
-      if (reason !== LINK_DELETED_REASON) return;
+      // The link is gone (explicit unlink `link.deleted`, or `user.deleted`
+      // whose FK cascade removed the link). Still owe the client one *unmanage*
+      // push using the username captured before the row cascaded away (#253).
+      // Any other missing-link case has nothing to do.
+      if (!UNMANAGE_REASONS.has(reason)) return;
       const unlink = unlinkDetailSchema.safeParse(detail);
       if (!unlink.success) return;
-      await runner.unmanage({ client, username: unlink.data.osUsername, userId, reason });
+      // audit_log.user_id references users(id) ON DELETE SET NULL; pass null if
+      // the user row is already gone so the audit insert never fails its FK.
+      const auditUserId = getUser(db, userId) !== undefined ? userId : null;
+      await runner.unmanage({
+        client,
+        username: unlink.data.osUsername,
+        userId: auditUserId,
+        reason,
+      });
       return;
     }
 
