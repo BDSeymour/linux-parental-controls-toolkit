@@ -1,7 +1,7 @@
 # Plan — #406: explicit per-client SSH-target override
 
-Issue: [#406](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/406)
-Builds on: [#355](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/355)
+Issue: [#406](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/406)
+Builds on: [#355](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/355)
 (metadata capture — `reported_ips` / `source_ip` / `friendly_name`, already on `main`).
 Composes with: post-enrol connectivity verification (#354).
 

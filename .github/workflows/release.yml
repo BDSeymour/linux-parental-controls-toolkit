@@ -53,7 +53,10 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/benseymourodb/linux-parental-controls-toolkit
+          # Derived dynamically so account renames and forks stay valid;
+          # docker/metadata-action@v5 automatically lowercases the image name
+          # as required by GHCR.
+          images: ghcr.io/${{ github.repository }}
           # latest=auto: `latest` (and the {{major}}.{{minor}} alias) apply only to
           # a stable release. A prerelease tag (vX.Y.Z-alpha.N) publishes the exact
           # {{version}} only, so an alpha never moves `latest`.
