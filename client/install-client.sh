@@ -149,6 +149,9 @@ Options:
                             be supplied via PCT_SUPERVISED_USERS (space list).
   --ssh-user NAME           SSH principal the dashboard connects as
                             (default: pct-agent).
+  --timekpr-mirror-url URL  Server-hosted timekpr-next mirror base URL (e.g.
+                            https://dashboard.lan/apt/timekpr), or 'none' to
+                            disable. Defaults to <server-url>/apt/timekpr.
   --skip-enrol              Upgrade-in-place: re-run the provision + baseline +
                             self-test steps on an ALREADY-enrolled client and
                             skip the enrolment exchange (and authorizing the SSH
@@ -162,6 +165,7 @@ Options:
 Environment:
   PCT_DRY_RUN=1             Print the plan without changing anything.
   PCT_SKIP_ENROL=1          Same as --skip-enrol (upgrade-in-place).
+  PCT_TIMEKPR_MIRROR_URL    Override or disable ('none') the mirror probe URL.
 EOF
 }
 
@@ -386,11 +390,7 @@ pct_orch_build_enrol_body() {
 # sshPublicKey) never contain a '"', so a non-greedy "up to the next quote"
 # match is exact; null yields no match -> empty (the graceful-degrade signal).
 pct_orch_json_string() {
-  local field="$1" json
-  json="$(cat)"
-  if [[ "$json" =~ \"$field\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then
-    printf '%s' "${BASH_REMATCH[1]}"
-  fi
+  pct_json_string "$@"
 }
 
 # Extract a top-level JSON integer field's value from stdin, or the empty string
@@ -643,6 +643,48 @@ pct_orch_verify_connection() {
   rm -f "$body_file"
 }
 
+# Handle the server's timekprMirror enrolment advertisement (#394): if managed
+# mode advertises a cached .deb that baseline did not already install (e.g. a
+# custom aptPath or a first refresh finishing right before enrol), fetch and
+# install it from <server-url><aptPath>/<debFilename>.
+pct_orch_handle_mirror_advertisement() {
+  local server="$1" response="$2"
+  [[ "$response" == *'"timekprMirror"'* ]] || return 0
+  local mirror_json="${response#*\"timekprMirror\"}"
+  local mode
+  mode="$(printf '%s' "$mirror_json" | pct_json_string mode)"
+  case "$mode" in
+  managed)
+    local apt_path mirror_pkg mirror_ver deb_file path_re='^/[A-Za-z0-9._/-]+$'
+    apt_path="$(printf '%s' "$mirror_json" | pct_json_string aptPath)"
+    mirror_pkg="$(printf '%s' "$mirror_json" | pct_json_string package)"
+    mirror_ver="$(printf '%s' "$mirror_json" | pct_json_string version)"
+    deb_file="$(printf '%s' "$mirror_json" | pct_json_string debFilename)"
+    if [ -z "$deb_file" ] || [ -z "$apt_path" ]; then
+      pct_log "dashboard timekpr mirror has no cached package yet; using distro/PPA baseline"
+      return 0
+    fi
+    if [[ ! "$apt_path" =~ $path_re ]] || [[ "$apt_path" == *".."* ]]; then
+      pct_err "dashboard advertised unsafe timekpr mirror aptPath '${apt_path}'"
+      return 1
+    fi
+    case "${PCT_TIMEKPR_MIRROR_URL:-}" in
+    none | disabled | 0 | false | no) return 0 ;;
+    esac
+    if [ "${PCT_TIMEKPR_MIRROR_INSTALLED_PKG:-}" = "$mirror_pkg" ] &&
+      [ "${PCT_TIMEKPR_MIRROR_INSTALLED_VER:-}" = "$mirror_ver" ]; then
+      return 0
+    fi
+    pct_baseline_install_timekpr_deb "${server%/}${apt_path}" "$mirror_pkg" "$mirror_ver" "$deb_file" ""
+    ;;
+  external)
+    local ext_url
+    ext_url="$(printf '%s' "$mirror_json" | pct_json_string url)"
+    pct_log "dashboard advertised external timekpr mirror: ${ext_url}"
+    ;;
+  esac
+}
+
 # Step 7 (final): hand off to the post-install self-test (#80) if it is present.
 # It is a separate deliverable; until it lands the orchestrator notes it and
 # completes successfully rather than failing the install.
@@ -704,6 +746,12 @@ pct_install_client() {
   pct_orch_provision_agent
 
   # Step: install + baseline-configure the upstream tools.
+  # When no explicit mirror URL was configured, probe the dashboard's managed
+  # mirror endpoint so fresh installs fetch timekpr-next over the LAN without
+  # hitting Launchpad.
+  if [ -z "${PCT_TIMEKPR_MIRROR_URL:-}" ] && [ -n "$server_url" ]; then
+    PCT_TIMEKPR_MIRROR_PROBE_URL="${server_url%/}/apt/timekpr"
+  fi
   pct_step "Install + baseline-configure the upstream tools"
   pct_install_baseline_tools "${users[@]}"
 
@@ -726,6 +774,7 @@ pct_install_client() {
       # Step: authorize the dashboard SSH key + persist the client bearer token.
       pct_orch_authorize_key "$ssh_pubkey"
       pct_orch_persist_credentials "$server_url" "$client_id" "$bearer"
+      pct_orch_handle_mirror_advertisement "$server_url" "$response"
       # Step: prove the dashboard can reach us over SSH now that its key is
       # authorized (#354). Enrolment only proved client→server; this closes the
       # loop before the admin walks away thinking the install "worked".
@@ -817,6 +866,18 @@ pct_orch_main() {
       ;;
     --ssh-user=*)
       ssh_user="${1#*=}"
+      shift
+      ;;
+    --timekpr-mirror-url)
+      [ "$#" -ge 2 ] || {
+        pct_err "--timekpr-mirror-url needs a value"
+        return 2
+      }
+      PCT_TIMEKPR_MIRROR_URL="$2"
+      shift 2
+      ;;
+    --timekpr-mirror-url=*)
+      PCT_TIMEKPR_MIRROR_URL="${1#*=}"
       shift
       ;;
     --skip-enrol | --skip-enrolment | --skip-enrollment)

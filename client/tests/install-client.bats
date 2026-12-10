@@ -648,3 +648,45 @@ EOS
   [ "$status" -eq 0 ]
   [ ! -e "${PCT_STATE_DIR}/pct-client.env" ]
 }
+
+# --- server-hosted timekpr-next mirror plumbing (#394) ---------------------
+
+@test "orchestrator auto-probes dashboard mirror and skips PPA when cached (#394)" {
+  export PCT_TIMEKPR_USE_PPA=1
+  export PCT_FAKE_MIRROR_MANIFEST='{"package":"timekpr-next","version":"0.5.5","filename":"timekpr-next_0.5.5_all.deb"}'
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"B","sshPublicKey":null,"supervisedUsers":[],"timekprMirror":{"mode":"managed","aptPath":"/apt/timekpr","package":"timekpr-next","version":"0.5.5","debFilename":"timekpr-next_0.5.5_all.deb"}}'
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"https://parentalcontrols.lan/apt/timekpr/manifest.json"* ]]
+  [[ "$output" == *"https://parentalcontrols.lan/apt/timekpr/timekpr-next_0.5.5_all.deb"* ]]
+  [[ "$output" != *"Adding Timekpr-nExT PPA"* ]]
+  # Installed during baseline -> enrol advertisement must not install a second time.
+  [ "$(printf '%s\n' "$output" | grep -c 'timekpr-next_0.5.5_all.deb --output\|--output .*/timekpr-next_0.5.5_all.deb')" -eq 1 ]
+}
+
+@test "orchestrator respects --timekpr-mirror-url=none opt-out" {
+  ok_args --timekpr-mirror-url=none
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"/apt/timekpr/manifest.json"* ]]
+  [[ "$output" == *"Installing timekpr-next from the distribution repositories"* ]]
+}
+
+@test "orchestrator installs from enrol timekprMirror advertisement when baseline missed it" {
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"B","sshPublicKey":null,"supervisedUsers":[],"timekprMirror":{"mode":"managed","aptPath":"/custom/apt","package":"timekpr-next","version":"0.5.5","debFilename":"timekpr-next_0.5.5_all.deb"}}'
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"https://parentalcontrols.lan/custom/apt/timekpr-next_0.5.5_all.deb"* ]]
+  [[ "$output" == *"apt-get install -y --no-install-recommends"*"/timekpr-next_0.5.5_all.deb"* ]]
+}
+
+@test "orchestrator rejects unsafe aptPath and logs external mirror advertisement" {
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"B","sshPublicKey":null,"supervisedUsers":[],"timekprMirror":{"mode":"managed","aptPath":"/../etc","package":"timekpr-next","version":"0.5.5","debFilename":"timekpr-next_0.5.5_all.deb"}}'
+  ok_args
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"unsafe timekpr mirror aptPath"* ]]
+
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"B","sshPublicKey":null,"supervisedUsers":[],"timekprMirror":{"mode":"external","url":"https://apt.lan/timekpr"}}'
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"advertised external timekpr mirror: https://apt.lan/timekpr"* ]]
+}

@@ -569,3 +569,168 @@ EOS
   [ "$(grep -c 'try-restart aw-watcher-afk.service' "$rec")" -eq 1 ]
   [ "$(grep -c 'try-restart aw-watcher-window.service' "$rec")" -eq 1 ]
 }
+
+# --- server-hosted timekpr-next mirror (#394) -------------------------------
+
+@test "mirror path downloads manifest + .deb and skips Launchpad PPA (dry-run)" {
+  PCT_TIMEKPR_USE_PPA=1 plan --supervised-user alice --timekpr-mirror-url https://dash.lan/apt/timekpr
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"https://dash.lan/apt/timekpr/manifest.json"* ]]
+  [[ "$output" == *"skipping Launchpad PPA"* ]]
+  [[ "$output" != *"Adding Timekpr-nExT PPA"* ]]
+  [[ "$output" == *"https://dash.lan/apt/timekpr/timekpr-next_0.5.5_all.deb"* ]]
+  [[ "$output" == *"apt-get install -y --no-install-recommends"*"/timekpr-next_0.5.5_all.deb"* ]]
+}
+
+@test "mirror path supports timekpr-next-beta channel from manifest (dry-run)" {
+  PCT_FAKE_MIRROR_MANIFEST='{"package":"timekpr-next-beta","version":"0.6.0~beta1","filename":"timekpr-next-beta_0.6.0~beta1_all.deb"}' \
+    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr \
+    plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"timekpr-next-beta 0.6.0~beta1"* ]]
+  [[ "$output" == *"timekpr-next-beta_0.6.0~beta1_all.deb"* ]]
+}
+
+@test "mirror falls back cleanly to distro/PPA on 404/503 or explicit opt-out" {
+  PCT_FAKE_MIRROR_MANIFEST=404 PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr \
+    plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"falling back to distro/PPA"* ]]
+  [[ "$output" == *"Installing timekpr-next from the distribution repositories"* ]]
+
+  PCT_FAKE_MIRROR_MANIFEST=503 PCT_TIMEKPR_USE_PPA=1 PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr \
+    plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Adding Timekpr-nExT PPA"* ]]
+
+  PCT_TIMEKPR_MIRROR_URL=none plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"mirror disabled"* ]]
+  [[ "$output" == *"Installing timekpr-next from the distribution repositories"* ]]
+}
+
+@test "rejects unsafe mirror URLs, traversal filenames, bad packages, and bad sha256" {
+  PCT_TIMEKPR_MIRROR_URL=file:///etc/passwd plan --supervised-user alice
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"invalid timekpr mirror URL"* ]]
+
+  PCT_FAKE_MIRROR_MANIFEST='{"package":"timekpr-next","version":"0.5.5","filename":"../evil.deb"}' \
+    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr plan --supervised-user alice
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"unsafe filename"* ]]
+
+  PCT_FAKE_MIRROR_MANIFEST='{"package":"timekpr-next","version":"0.5.5","filename":"other_0.5.5_all.deb"}' \
+    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr plan --supervised-user alice
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"unsafe filename"* ]]
+
+  PCT_FAKE_MIRROR_MANIFEST='{"package":"evilpkg","version":"1.0","filename":"evilpkg_1.0_all.deb"}' \
+    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr plan --supervised-user alice
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"invalid package"* ]]
+
+  PCT_FAKE_MIRROR_MANIFEST='{"package":"timekpr-next","version":"0.5.5","filename":"timekpr-next_0.5.5_all.deb","sha256":"bad"}' \
+    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr plan --supervised-user alice
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"invalid sha256"* ]]
+}
+
+@test "real-run mirror probes manifest, downloads to private mktemp dir, and installs .deb" {
+  local payload="${TMP}/payload.deb"
+  printf '!<arch>\nfake-deb-bytes' >"$payload"
+  local sha
+  sha="$(sha256sum "$payload" | cut -d' ' -f1)"
+
+  local curl_stub="${TMP}/curl" apt_stub="${TMP}/apt" dpkg_stub="${TMP}/dpkg" apt_log="${TMP}/apt.log"
+  cat >"$curl_stub" <<EOS
+#!/usr/bin/env bash
+out="" url="\${@: -1}" prev=""
+for a in "\$@"; do [ "\$prev" = "--output" ] && out="\$a"; prev="\$a"; done
+case "\$url" in
+  */manifest.json)
+    printf '{"package":"timekpr-next","version":"0.5.5","filename":"timekpr-next_0.5.5_all.deb"}' >"\$out"
+    printf '200' ;;
+  */timekpr-next_0.5.5_all.deb)
+    cp "${payload}" "\$out" ;;
+  *) exit 22 ;;
+esac
+EOS
+  cat >"$apt_stub" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >>"${apt_log}"
+for a in "\$@"; do
+  if [[ "\$a" == *.deb ]]; then
+    [ -f "\$a" ] || exit 1
+    echo "DIR_MODE=\$(stat -c '%a' "\$(dirname "\$a")")" >>"${apt_log}"
+  fi
+done
+EOS
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$dpkg_stub"
+  chmod +x "$curl_stub" "$apt_stub" "$dpkg_stub"
+
+  # 1. #438 shipped manifest (no sha256 field) -> installs and cleans tempdir.
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_APT_GET="$apt_stub" PCT_DPKG_QUERY="$dpkg_stub" \
+    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr bash -c '
+      source "$1"
+      pct_baseline_probe_timekpr_mirror
+      [ "$PCT_TIMEKPR_MIRROR_ACTIVE" = "1" ]
+      pct_baseline_install_timekpr_deb "$PCT_TIMEKPR_MIRROR_ACTIVE_URL" "$PCT_TIMEKPR_MIRROR_PKG" "$PCT_TIMEKPR_MIRROR_VER" "$PCT_TIMEKPR_MIRROR_FILE" "$PCT_TIMEKPR_MIRROR_SHA256"
+    ' _ "$SCRIPT"
+  [ "$status" -eq 0 ]
+  grep -q 'install -y --no-install-recommends .*/timekpr-next_0.5.5_all.deb' "$apt_log"
+  grep -qx 'DIR_MODE=700' "$apt_log"
+
+  # 2. Mismatched sha256 aborts before apt-get install.
+  : >"$apt_log"
+  local bad_sha="0000000000000000000000000000000000000000000000000000000000000000"
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_APT_GET="$apt_stub" PCT_DPKG_QUERY="$dpkg_stub" bash -c '
+    source "$1"
+    pct_baseline_install_timekpr_deb https://dash.lan/apt/timekpr timekpr-next 0.5.5 timekpr-next_0.5.5_all.deb "$2"
+  ' _ "$SCRIPT" "$bad_sha"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"SHA-256 verification failed"* ]]
+  [ ! -s "$apt_log" ]
+
+  # 3. Matching sha256 succeeds.
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_APT_GET="$apt_stub" PCT_DPKG_QUERY="$dpkg_stub" bash -c '
+    source "$1"
+    pct_baseline_install_timekpr_deb https://dash.lan/apt/timekpr timekpr-next 0.5.5 timekpr-next_0.5.5_all.deb "$2"
+  ' _ "$SCRIPT" "$sha"
+  [ "$status" -eq 0 ]
+}
+
+@test "real-run mirror skips download when matching version is already installed" {
+  local curl_stub="${TMP}/curl-unused" dpkg_stub="${TMP}/dpkg-installed"
+  printf '#!/usr/bin/env bash\necho "SHOULD_NOT_DOWNLOAD"\nexit 99\n' >"$curl_stub"
+  printf '#!/usr/bin/env bash\nprintf "install ok installed\\t0.5.5"\n' >"$dpkg_stub"
+  chmod +x "$curl_stub" "$dpkg_stub"
+
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_DPKG_QUERY="$dpkg_stub" bash -c '
+    source "$1"
+    pct_baseline_install_timekpr_deb https://dash.lan/apt/timekpr timekpr-next 0.5.5 timekpr-next_0.5.5_all.deb
+  ' _ "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"timekpr-next 0.5.5 already installed"* ]]
+  [[ "$output" != *"SHOULD_NOT_DOWNLOAD"* ]]
+}
+
+@test "real-run mirror 404 falls back without activating mirror" {
+  local curl_stub="${TMP}/curl-404"
+  cat >"$curl_stub" <<'EOS'
+#!/usr/bin/env bash
+out="" prev=""
+for a in "$@"; do [ "$prev" = "--output" ] && out="$a"; prev="$a"; done
+printf '{"error":"no timekpr package is cached yet"}' >"$out"
+printf '404'
+EOS
+  chmod +x "$curl_stub"
+
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr bash -c '
+    source "$1"
+    pct_baseline_probe_timekpr_mirror
+    echo "ACTIVE=${PCT_TIMEKPR_MIRROR_ACTIVE}"
+  ' _ "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ACTIVE=0"* ]]
+  [[ "$output" == *"falling back to distro/PPA"* ]]
+}
