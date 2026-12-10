@@ -68,7 +68,7 @@ export function registerIntegrationRoutes(scope: FastifyInstance, settings: Sett
     windowMs: settings.integrations.rateLimitWindowSeconds * 1000,
   });
 
-  // The bearer guard used by the (future) inbound integration endpoints (#113).
+  // The bearer guard used by the inbound integration endpoints (#113).
   // Decorated here, bound to this scope's db + limiter, so those endpoints apply
   // it with `{ preHandler: scope.requireIntegrationToken("grants:write") }`.
   scope.decorate("requireIntegrationToken", makeRequireIntegrationToken(scope.db, rateLimiter));

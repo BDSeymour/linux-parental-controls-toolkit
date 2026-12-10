@@ -1,26 +1,6 @@
 /**
- * A minimal in-memory fixed-window **request-count** limiter for the inbound
- * integration surface (#115).
- *
- * `/api/integrations/*` authenticates external systems by a per-integration
- * bearer token (#114). `docs/architecture.md` → "External integrations"
- * requires those tokens to be rate-limited so a noisy or misbehaving integrator
- * (a retry storm from the family-calendar rewards webhook, a runaway loop)
- * can't overwhelm the single-process dashboard. This is that limiter: a
- * fixed-window count of *every* authenticated request per key (the token id),
- * held in process memory.
- *
- * It is deliberately **not** the failed-attempt limiter in `auth/rate-limit.ts`
- * — that one counts *failures* and clears on success (login / enrol
- * throttling). Per-token API throttling is the opposite shape: every request
- * counts, and the window resets only by elapsing. Two small mechanisms with
- * clear, separate semantics beat one overloaded class, and neither needs a
- * dependency — the same reasoning `auth/rate-limit.ts` records for not reaching
- * for `@fastify/rate-limit` (there is one process, so a distributed limiter is
- * more than this surface calls for).
- *
- * The clock is injectable so the window behaviour is testable without real
- * time.
+ * In-memory fixed-window request-count limiter for `/api/integrations/*` (#115),
+ * keyed by authenticated integration-token id. Injectable clock for tests.
  *
  * License boundary: none touched — plain TypeScript + `node`'s own clock.
  */
@@ -115,8 +95,6 @@ export class FixedWindowQuota implements IntegrationRateLimiter {
       window = { count: 0, startedAt: at };
       this.windows.set(key, window);
     }
-    // Only increment while at or below the ceiling; once over, hold the count so
-    // a long flood in one window stays bounded.
     if (window.count <= this.maxRequests) {
       window.count += 1;
     }

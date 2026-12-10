@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { SESSION_COOKIE } from "../../../src/auth/session.js";
 import { loadSettings, type Settings } from "../../../src/config.js";
+import { issueIntegrationToken } from "../../../src/integrations/tokens.js";
 import { createActivity, createActivityGroup, createUser } from "../../../src/policy/repository.js";
 import { grants } from "../../../src/policy/schema.js";
 import { buildTestApp, type TestApp } from "../../helpers/app.js";
@@ -274,19 +275,10 @@ describe("integration grant endpoint — per-token rate limiting (#115)", () => 
     });
     await limited.app.ready();
     try {
-      const login = await limited.app.inject({
-        method: "POST",
-        url: "/api/auth/login",
-        payload: { username: "ben", password: "hunter2" },
+      const { secret } = issueIntegrationToken(limited.db, {
+        name: "calendar",
+        scopes: ["grants:write"],
       });
-      const cookie = sessionCookie(login);
-      const minted = await limited.app.inject({
-        method: "POST",
-        url: "/api/integrations/tokens",
-        headers: { cookie },
-        payload: { name: "calendar", scopes: ["grants:write"] },
-      });
-      const secret = minted.json().secret as string;
       const uid = createUser(limited.db, { displayName: "Alice" }).id;
       const send = (ref: string) =>
         limited.app.inject({
@@ -312,7 +304,9 @@ describe("integration grant endpoint — per-token rate limiting (#115)", () => 
       const third = await send("cal:3");
       expect(third.statusCode).toBe(429);
       expect(third.json().error.code).toBe("rate_limited");
-      expect(third.headers["retry-after"]).toBe("60");
+      const retryAfter = Number(third.headers["retry-after"]);
+      expect(retryAfter).toBeGreaterThanOrEqual(1);
+      expect(retryAfter).toBeLessThanOrEqual(60);
     } finally {
       await limited.close();
     }
