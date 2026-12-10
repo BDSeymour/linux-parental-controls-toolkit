@@ -77,6 +77,28 @@ PCT_AW_VERSION_CHANGED=0
 # proven flaky (the Launchpad lookup's fixed ~10s timeout fails on slow links).
 PCT_TIMEKPR_USE_PPA="${PCT_TIMEKPR_USE_PPA:-0}"
 
+# Server-hosted timekpr-next mirror (#394, epic #389): when PCT_TIMEKPR_MIRROR_URL
+# (or PCT_TIMEKPR_MIRROR_PROBE_URL from install-client.sh) is set, probe
+# <url>/manifest.json and install the cached .deb over the LAN instead of
+# hitting Launchpad. Set PCT_TIMEKPR_MIRROR_URL=none|disabled|0 to opt out.
+PCT_TIMEKPR_MIRROR_URL="${PCT_TIMEKPR_MIRROR_URL:-}"
+PCT_TIMEKPR_MIRROR_PROBE_URL="${PCT_TIMEKPR_MIRROR_PROBE_URL:-}"
+PCT_TIMEKPR_MIRROR_REQUIRE_SHA256="${PCT_TIMEKPR_MIRROR_REQUIRE_SHA256:-0}"
+PCT_MIRROR_FETCH_TIMEOUT="${PCT_MIRROR_FETCH_TIMEOUT:-30}"
+PCT_CURL="${PCT_CURL:-curl}"
+PCT_APT_GET="${PCT_APT_GET:-apt-get}"
+PCT_DPKG_QUERY="${PCT_DPKG_QUERY:-dpkg-query}"
+PCT_DPKG_DEB="${PCT_DPKG_DEB:-dpkg-deb}"
+
+PCT_TIMEKPR_MIRROR_ACTIVE=0
+PCT_TIMEKPR_MIRROR_ACTIVE_URL=""
+PCT_TIMEKPR_MIRROR_PKG=""
+PCT_TIMEKPR_MIRROR_VER=""
+PCT_TIMEKPR_MIRROR_FILE=""
+PCT_TIMEKPR_MIRROR_SHA256=""
+PCT_TIMEKPR_MIRROR_INSTALLED_PKG=""
+PCT_TIMEKPR_MIRROR_INSTALLED_VER=""
+
 # Timekpr-nExT upstream PPA (Ubuntu/Mint), used only when PCT_TIMEKPR_USE_PPA=1.
 # We add it ourselves rather than via `add-apt-repository`, whose Launchpad
 # lookup has a ~10s timeout hardcoded in software-properties (no flag, no env
@@ -189,7 +211,169 @@ pct_apply_change() {
   "$PCT_SYSTEMCTL" "$action" "$unit"
 }
 
-# --- step: apt repositories ------------------------------------------------
+# --- step: apt repositories & server mirror --------------------------------
+
+pct_mirror_valid_url() {
+  local re='^https?://[^[:space:]"'\''<>?#@[:cntrl:]]+$'
+  [[ "$1" =~ $re ]]
+}
+
+pct_mirror_is_opted_out() {
+  case "${1:-}" in
+  none | disabled | 0 | false | no) return 0 ;;
+  *) return 1 ;;
+  esac
+}
+
+# Validate package, version, .deb basename, and optional sha256 against strict allowlists.
+pct_mirror_validate_fields() {
+  local pkg="$1" ver="$2" name="$3" sha256="${4:-}"
+  local ver_re='^[A-Za-z0-9._+~:-]{1,64}$'
+  local file_re='^[A-Za-z0-9][A-Za-z0-9._+~-]*\.deb$'
+  local sha_re='^[0-9a-fA-F]{64}$'
+  case "$pkg" in
+  timekpr-next | timekpr-next-beta) ;;
+  *)
+    pct_err "timekpr mirror has invalid package '${pkg}'"
+    return 1
+    ;;
+  esac
+  [[ "$ver" =~ $ver_re ]] || {
+    pct_err "timekpr mirror has invalid version '${ver}'"
+    return 1
+  }
+  { [[ "$name" =~ $file_re ]] && [[ "$name" != *".."* ]] && [[ "$name" == "${pkg}_"* ]]; } || {
+    pct_err "timekpr mirror has unsafe filename '${name}'"
+    return 1
+  }
+  if [ -n "$sha256" ] && [[ ! "$sha256" =~ $sha_re ]]; then
+    pct_err "timekpr mirror has invalid sha256"
+    return 1
+  fi
+}
+
+pct_mirror_activate() {
+  PCT_TIMEKPR_MIRROR_ACTIVE=1
+  PCT_TIMEKPR_MIRROR_ACTIVE_URL="$1"
+  pct_ok "Timekpr-nExT mirror active at ${1} (${PCT_TIMEKPR_MIRROR_PKG} ${PCT_TIMEKPR_MIRROR_VER}); skipping Launchpad PPA"
+}
+
+# Parse and validate a mirror manifest JSON payload ({package,version,filename,sha256?}).
+pct_baseline_parse_mirror_manifest() {
+  local json="$1"
+  local pkg ver file sha256 sha_re='\"sha256\"[[:space:]]*:[[:space:]]*([^,[:space:]\}]+)'
+  pkg="$(printf '%s' "$json" | pct_json_string package)"
+  ver="$(printf '%s' "$json" | pct_json_string version)"
+  file="$(printf '%s' "$json" | pct_json_string filename)"
+  sha256="$(printf '%s' "$json" | pct_json_string sha256)"
+  if [[ "$json" =~ $sha_re ]] && [ "${BASH_REMATCH[1]}" != "null" ] && [ -z "$sha256" ]; then
+    pct_err "timekpr mirror has invalid sha256"
+    return 1
+  fi
+  if [ -z "$sha256" ] && pct_is_true "$PCT_TIMEKPR_MIRROR_REQUIRE_SHA256"; then
+    pct_err "timekpr mirror manifest omitted required sha256"
+    return 1
+  fi
+
+  pct_mirror_validate_fields "$pkg" "$ver" "$file" "$sha256" || return 1
+
+  PCT_TIMEKPR_MIRROR_PKG="$pkg"
+  PCT_TIMEKPR_MIRROR_VER="$ver"
+  PCT_TIMEKPR_MIRROR_FILE="$file"
+  PCT_TIMEKPR_MIRROR_SHA256="$(printf '%s' "$sha256" | tr '[:upper:]' '[:lower:]')"
+}
+
+# Probe <mirror>/manifest.json. On 200 with a valid manifest, activates the
+# mirror path so Launchpad PPA setup and distro timekpr-next are skipped. On
+# 404/503/unreachable/unset (or bad 200 on implicit probe), falls back cleanly.
+pct_baseline_probe_timekpr_mirror() {
+  PCT_TIMEKPR_MIRROR_ACTIVE=0
+  PCT_TIMEKPR_MIRROR_ACTIVE_URL=""
+  PCT_TIMEKPR_MIRROR_PKG=""
+  PCT_TIMEKPR_MIRROR_VER=""
+  PCT_TIMEKPR_MIRROR_FILE=""
+  PCT_TIMEKPR_MIRROR_SHA256=""
+
+  local mirror_url="" explicit=0
+  if pct_mirror_is_opted_out "${PCT_TIMEKPR_MIRROR_URL:-}"; then
+    pct_log "Timekpr-nExT mirror disabled via PCT_TIMEKPR_MIRROR_URL=${PCT_TIMEKPR_MIRROR_URL}"
+    return 0
+  elif [ -n "${PCT_TIMEKPR_MIRROR_URL:-}" ]; then
+    mirror_url="${PCT_TIMEKPR_MIRROR_URL%/}"
+    explicit=1
+  elif [ -n "${PCT_TIMEKPR_MIRROR_PROBE_URL:-}" ]; then
+    mirror_url="${PCT_TIMEKPR_MIRROR_PROBE_URL%/}"
+    explicit=0
+  else
+    return 0
+  fi
+
+  if ! pct_mirror_valid_url "$mirror_url"; then
+    pct_err "invalid timekpr mirror URL '${mirror_url}' (must be http:// or https:// without query/fragment/userinfo)"
+    return 1
+  fi
+
+  local manifest_url="${mirror_url}/manifest.json"
+  if pct_is_dry_run; then
+    printf '%s %s\n' "$PCT_DRYRUN_PREFIX" \
+      "${PCT_CURL} --silent --show-error --max-time ${PCT_MIRROR_FETCH_TIMEOUT} -- ${manifest_url}" >&2
+    local fake="${PCT_FAKE_MIRROR_MANIFEST:-}"
+    if [ "$fake" = "404" ] || [ "$fake" = "503" ] || [ "$fake" = "disabled" ]; then
+      pct_log "no cached timekpr mirror at ${manifest_url} (HTTP ${fake}); falling back to distro/PPA"
+      return 0
+    fi
+    if [ -z "$fake" ]; then
+      if [ "$explicit" -eq 0 ]; then
+        pct_log "probed ${manifest_url} (uses server mirror if cached, else falls back to distro/PPA)"
+        return 0
+      fi
+      fake='{"package":"timekpr-next","version":"0.5.5","filename":"timekpr-next_0.5.5_all.deb"}'
+    fi
+    if ! pct_baseline_parse_mirror_manifest "$fake"; then
+      [ "$explicit" -eq 0 ] && {
+        pct_warn "invalid timekpr mirror manifest at ${manifest_url}; falling back to distro/PPA"
+        return 0
+      }
+      return 1
+    fi
+    pct_mirror_activate "$mirror_url"
+    return 0
+  fi
+
+  local body_file http rc=0 manifest_json=""
+  body_file="$(mktemp)"
+  http="$("$PCT_CURL" --silent --show-error \
+    --max-time "$PCT_MIRROR_FETCH_TIMEOUT" \
+    --output "$body_file" \
+    --write-out '%{http_code}' \
+    -- "$manifest_url")" || rc=$?
+  manifest_json="$(cat "$body_file" 2>/dev/null || true)"
+  rm -f "$body_file"
+
+  if [ "$rc" -ne 0 ]; then
+    pct_warn "could not reach timekpr mirror at ${manifest_url} (curl exit ${rc}); falling back to distro/PPA"
+    return 0
+  fi
+
+  case "$http" in
+  200)
+    if ! pct_baseline_parse_mirror_manifest "$manifest_json"; then
+      if [ "$explicit" -eq 0 ]; then
+        pct_warn "invalid timekpr mirror manifest at ${manifest_url}; falling back to distro/PPA"
+        return 0
+      fi
+      return 1
+    fi
+    pct_mirror_activate "$mirror_url"
+    ;;
+  404 | 503)
+    pct_log "no cached timekpr mirror at ${manifest_url} (HTTP ${http}); falling back to distro/PPA"
+    ;;
+  *)
+    pct_warn "timekpr mirror ${manifest_url} returned HTTP ${http}; falling back to distro/PPA"
+    ;;
+  esac
+}
 
 # Resolve the Ubuntu series (apt "Suite") the PPA is consumed for. Mint reports
 # its Ubuntu base in UBUNTU_CODENAME (e.g. jammy); plain Ubuntu uses
@@ -286,16 +470,19 @@ EOF
 
 pct_baseline_add_repositories() {
   pct_step "Add upstream package repositories"
-  # timekpr-next: default to the distribution's own repositories (no external
-  # repo). The PPA is opt-in for older releases that don't carry the package.
-  if ! pct_is_true "$PCT_TIMEKPR_USE_PPA"; then
+  pct_baseline_probe_timekpr_mirror
+  # timekpr-next: prefer the server-hosted mirror when active, else distro (or
+  # opt-in PPA). Skipping the PPA here keeps Launchpad off the critical path.
+  if [ "${PCT_TIMEKPR_MIRROR_ACTIVE:-0}" = "1" ]; then
+    :
+  elif ! pct_is_true "$PCT_TIMEKPR_USE_PPA"; then
     pct_ok "Installing timekpr-next from the distribution repositories (no PPA); set PCT_TIMEKPR_USE_PPA=1 to add ${TIMEKPR_PPA} on a release that lacks it"
   elif compgen -G "$TIMEKPR_PPA_LIST_GLOB" >/dev/null 2>&1 || [ -f "$TIMEKPR_PPA_SOURCES" ]; then
     pct_ok "Timekpr-nExT PPA already present"
   else
     pct_baseline_add_timekpr_ppa
   fi
-  pct_retry apt-get update -q
+  pct_retry "$PCT_APT_GET" update -q
   # ActivityWatch is an upstream release bundle (handled below); e2guardian
   # ships in the distro repositories — no extra repo needed for either.
 }
@@ -305,8 +492,105 @@ pct_baseline_add_repositories() {
 # True if a .deb package is already installed.
 pct_pkg_installed() {
   local status
-  status="$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)"
+  # shellcheck disable=SC2016  # '${Status}' is a dpkg-query format placeholder.
+  status="$("$PCT_DPKG_QUERY" -W -f='${Status}' "$1" 2>/dev/null || true)"
   [[ "$status" == *"install ok installed"* ]]
+}
+
+# True if a .deb package is installed at the exact version.
+pct_pkg_version_installed() {
+  local pkg="$1" want_ver="$2" out
+  # shellcheck disable=SC2016  # '${Status}'/'${Version}' are dpkg-query placeholders.
+  out="$("$PCT_DPKG_QUERY" -W -f='${Status}\t${Version}' "$pkg" 2>/dev/null || true)"
+  [[ "$out" == *"install ok installed"$'\t'"${want_ver}" ]]
+}
+
+pct_mirror_mark_installed() {
+  # shellcheck disable=SC2034  # Read by install-client.sh after sourcing this module.
+  PCT_TIMEKPR_MIRROR_INSTALLED_PKG="$1"
+  # shellcheck disable=SC2034
+  PCT_TIMEKPR_MIRROR_INSTALLED_VER="$2"
+}
+
+pct_mirror_install_staged() {
+  local tmp_dir="$1" deb_url="$2" pkg="$3" ver="$4" filename="$5" sha256="$6"
+  local deb_path="${tmp_dir}/${filename}"
+
+  pct_log "Downloading ${pkg} ${ver} from ${deb_url}"
+  pct_retry "$PCT_CURL" --fail --silent --show-error \
+    --max-time "$PCT_MIRROR_FETCH_TIMEOUT" \
+    --output "$deb_path" \
+    -- "$deb_url" || {
+    pct_err "failed to download ${deb_url}"
+    return 1
+  }
+  if [ ! -s "$deb_path" ]; then
+    pct_err "downloaded mirror package ${deb_path} is empty"
+    return 1
+  fi
+  if [ -n "$sha256" ]; then
+    pct_log "Verifying SHA-256 of ${filename}"
+    printf '%s  %s\n' "$sha256" "$deb_path" | sha256sum --check --status || {
+      pct_err "SHA-256 verification failed for ${filename}"
+      return 1
+    }
+  else
+    [[ "$deb_url" == http://* ]] && pct_warn "installing ${filename} over plain HTTP without sha256 verification"
+    if [ "$(head -c 7 "$deb_path" 2>/dev/null || true)" != '!<arch>' ] ||
+      { command -v "$PCT_DPKG_DEB" >/dev/null 2>&1 && ! "$PCT_DPKG_DEB" --info "$deb_path" >/dev/null 2>&1; }; then
+      pct_err "downloaded mirror file ${filename} is not a valid Debian package"
+      return 1
+    fi
+  fi
+
+  pct_log "Installing ${pkg} ${ver} from local mirror package"
+  pct_retry env DEBIAN_FRONTEND=noninteractive "$PCT_APT_GET" install -y --no-install-recommends "$deb_path"
+}
+
+# Download a mirror .deb into a private root-owned mktemp dir, verify sha256
+# (or .deb structure when sha256 is absent per #438), and install via apt-get.
+pct_baseline_install_timekpr_deb() {
+  local mirror_url="$1" pkg="$2" ver="$3" filename="$4" sha256="${5:-}"
+  pct_mirror_valid_url "$mirror_url" || {
+    pct_err "invalid timekpr mirror URL '${mirror_url}'"
+    return 1
+  }
+  pct_mirror_validate_fields "$pkg" "$ver" "$filename" "$sha256" || return 1
+  if [ -z "$sha256" ] && pct_is_true "$PCT_TIMEKPR_MIRROR_REQUIRE_SHA256"; then
+    pct_err "timekpr mirror manifest omitted required sha256"
+    return 1
+  fi
+
+  if pct_pkg_version_installed "$pkg" "$ver"; then
+    pct_ok "${pkg} ${ver} already installed (matches mirror)"
+    pct_mirror_mark_installed "$pkg" "$ver"
+    return 0
+  fi
+
+  local deb_url="${mirror_url%/}/${filename}"
+  if pct_is_dry_run; then
+    local dry_deb="/tmp/pct-timekpr-mirror.XXXXXX/${filename}"
+    printf '%s %s\n' "$PCT_DRYRUN_PREFIX" "mktemp -d (private mirror staging dir)" >&2
+    printf '%s %s\n' "$PCT_DRYRUN_PREFIX" \
+      "${PCT_CURL} --fail --silent --show-error --max-time ${PCT_MIRROR_FETCH_TIMEOUT} --output ${dry_deb} -- ${deb_url}" >&2
+    if [ -n "$sha256" ]; then
+      printf '%s %s\n' "$PCT_DRYRUN_PREFIX" "echo ${sha256}  ${dry_deb} | sha256sum --check --status" >&2
+    fi
+    printf '%s %s\n' "$PCT_DRYRUN_PREFIX" \
+      "env DEBIAN_FRONTEND=noninteractive ${PCT_APT_GET} install -y --no-install-recommends ${dry_deb}" >&2
+    pct_mirror_mark_installed "$pkg" "$ver"
+    return 0
+  fi
+
+  local tmp_dir rc=0
+  tmp_dir="$(mktemp -d)"
+  chmod 0700 "$tmp_dir"
+  pct_mirror_install_staged "$tmp_dir" "$deb_url" "$pkg" "$ver" "$filename" "$sha256" || rc=$?
+  rm -rf "$tmp_dir"
+  [ "$rc" -eq 0 ] || return "$rc"
+
+  pct_mirror_mark_installed "$pkg" "$ver"
+  pct_ok "${pkg} ${ver} installed from mirror"
 }
 
 pct_baseline_install_packages() {
@@ -316,8 +600,19 @@ pct_baseline_install_packages() {
   # the dashboard connects to (as pct-agent) for policy pushes, health probes,
   # and the telemetry tunnel. Fresh Linux Mint does not ship openssh-server by
   # default — without it the dashboard can never reach this client.
-  local pkg want=()
-  for pkg in timekpr-next e2guardian openssh-server curl unzip; do
+  local pkg want=() pkgs=()
+  if [ "${PCT_TIMEKPR_MIRROR_ACTIVE:-0}" = "1" ]; then
+    pct_baseline_install_timekpr_deb \
+      "$PCT_TIMEKPR_MIRROR_ACTIVE_URL" \
+      "$PCT_TIMEKPR_MIRROR_PKG" \
+      "$PCT_TIMEKPR_MIRROR_VER" \
+      "$PCT_TIMEKPR_MIRROR_FILE" \
+      "$PCT_TIMEKPR_MIRROR_SHA256"
+    pkgs=(e2guardian openssh-server curl unzip)
+  else
+    pkgs=(timekpr-next e2guardian openssh-server curl unzip)
+  fi
+  for pkg in "${pkgs[@]}"; do
     if pct_pkg_installed "$pkg"; then
       pct_ok "${pkg} already installed"
     else
@@ -331,7 +626,7 @@ pct_baseline_install_packages() {
   pct_log "Installing: ${want[*]}"
   # Network-dependent (downloads packages from the mirrors); retry on a
   # transient fetch failure rather than aborting the enrolment.
-  pct_retry env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${want[@]}"
+  pct_retry env DEBIAN_FRONTEND=noninteractive "$PCT_APT_GET" install -y --no-install-recommends "${want[@]}"
 }
 
 # --- step: SSH daemon ------------------------------------------------------
@@ -888,12 +1183,16 @@ Installs and baseline-configures Timekpr-nExT, ActivityWatch, and e2guardian
 on a Debian/Ubuntu/Mint client. Run as root (or via sudo) for a real install.
 
 Options:
-  --supervised-user USER   A Linux account to supervise (repeatable). May also
-                           be supplied via PCT_SUPERVISED_USERS (space list).
-  -h, --help               Show this help.
+  --supervised-user USER     A Linux account to supervise (repeatable). May also
+                             be supplied via PCT_SUPERVISED_USERS (space list).
+  --timekpr-mirror-url URL   Server-hosted timekpr-next mirror base URL (e.g.
+                             https://dashboard.lan/apt/timekpr), or 'none' to
+                             disable. Overrides PCT_TIMEKPR_MIRROR_URL.
+  -h, --help                 Show this help.
 
 Environment:
-  PCT_DRY_RUN=1            Print the plan without changing anything.
+  PCT_DRY_RUN=1              Print the plan without changing anything.
+  PCT_TIMEKPR_MIRROR_URL     Optional timekpr-next mirror base URL.
 EOF
 }
 
@@ -916,6 +1215,18 @@ pct_baseline_main() {
       ;;
     --supervised-user=*)
       users+=("${1#*=}")
+      shift
+      ;;
+    --timekpr-mirror-url)
+      [ "$#" -ge 2 ] || {
+        pct_err "--timekpr-mirror-url needs a value"
+        return 2
+      }
+      PCT_TIMEKPR_MIRROR_URL="$2"
+      shift 2
+      ;;
+    --timekpr-mirror-url=*)
+      PCT_TIMEKPR_MIRROR_URL="${1#*=}"
       shift
       ;;
     -h | --help)

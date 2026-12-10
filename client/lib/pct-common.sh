@@ -214,3 +214,13 @@ pct_file_checksum() {
     printf 'absent'
   fi
 }
+
+# Extract a JSON string field's value from stdin, or empty for null/absent.
+# Only suitable for constrained token fields without escaped quotes.
+pct_json_string() {
+  local field="$1" json
+  json="$(cat)"
+  if [[ "$json" =~ \"$field\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+}
