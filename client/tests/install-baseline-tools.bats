@@ -205,6 +205,35 @@ EOS
   [ "$(grep -c 'try-restart timekpr.service' "$rec")" -eq 1 ]
 }
 
+@test "a first ActivityWatch install plans no per-user restart (#347)" {
+  # Fresh AW_PREFIX (no version stamp) is a first install: units are enabled
+  # fresh and start clean on next login, so there is nothing to restart.
+  plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"ActivityWatch upgraded"* ]]
+}
+
+@test "a same-version ActivityWatch re-run plans no restart (#347)" {
+  mkdir -p "$AW_PREFIX"
+  printf '%s\n' "${AW_VERSION:-v0.13.2}" >"${AW_PREFIX}/.pct-aw-version"
+  plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already installed"* ]]
+  [[ "$output" != *"ActivityWatch upgraded"* ]]
+}
+
+@test "an ActivityWatch upgrade plans a best-effort per-user restart (#347)" {
+  mkdir -p "$AW_PREFIX"
+  # An older version was previously installed -> upgrade -> the running units
+  # hold the old binary and must be bounced (best-effort, per reachable user).
+  printf 'v0.13.1\n' >"${AW_PREFIX}/.pct-aw-version"
+  plan --supervised-user alice --supervised-user bob
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"upgrade detected (v0.13.1 -> ${AW_VERSION:-v0.13.2})"* ]]
+  echo "$output" | grep -q 'ActivityWatch upgraded: try-restart the aw-server/aw-watcher-\* --user units for alice (only if their session is reachable)'
+  echo "$output" | grep -q 'ActivityWatch upgraded: try-restart the aw-server/aw-watcher-\* --user units for bob (only if their session is reachable)'
+}
+
 @test "installs the openssh-server package (the dashboard connects over SSH)" {
   plan --supervised-user alice
   [ "$status" -eq 0 ]
@@ -486,4 +515,57 @@ run_enable_units() {
   [ -L "${home}/.config/systemd/user/default.target.wants/aw-server.service" ]
   [ -L "${home}/.config/systemd/user/default.target.wants/aw-watcher-afk.service" ]
   [ -L "${home}/.config/systemd/user/default.target.wants/aw-watcher-window.service" ]
+}
+
+run_aw_restart() {
+  local run_dir="$1" systemctl_stub="$2"
+  run env -u PCT_DRY_RUN \
+    PCT_SUDO="${SUDO_STUB:-sudo}" \
+    PCT_SYSTEMCTL="$systemctl_stub" \
+    PCT_RUN_USER_DIR="$run_dir" \
+    bash -c 'source "$1"; pct_aw_restart_user_units alice 4242' _ "$SCRIPT"
+}
+
+@test "aw per-user restart is a clean no-op when the --user bus is unreachable (real)" {
+  local rec="${TMP}/user-systemctl-calls" stub="${TMP}/user-systemctl"
+  printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n' "$rec" >"$stub"
+  chmod +x "$stub"
+  # Runtime dir exists without a `bus` socket -> still skips cleanly.
+  mkdir -p "${TMP}/run/4242"
+  run_aw_restart "${TMP}/run" "$stub"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"systemd --user bus is absent"* ]]
+  [ ! -f "$rec" ]
+}
+
+@test "aw per-user restart bounces each --user unit when the session is reachable (real)" {
+  local rec="${TMP}/user-systemctl-calls" stub="${TMP}/user-systemctl"
+  printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n' "$rec" >"$stub"
+  chmod +x "$stub"
+  bind_unix_socket "${TMP}/run/4242/bus"
+  setup_sudo_stub
+  run_aw_restart "${TMP}/run" "$stub"
+  [ "$status" -eq 0 ]
+  grep -qF -- "-u alice env XDG_RUNTIME_DIR=${TMP}/run/4242 DBUS_SESSION_BUS_ADDRESS=unix:path=${TMP}/run/4242/bus " "$SUDO_LOG"
+  [ "$(grep -c 'try-restart aw-server.service' "$rec")" -eq 1 ]
+  [ "$(grep -c 'try-restart aw-watcher-afk.service' "$rec")" -eq 1 ]
+  [ "$(grep -c 'try-restart aw-watcher-window.service' "$rec")" -eq 1 ]
+}
+
+@test "aw per-user restart is best-effort: one unit failing does not abort (real)" {
+  local rec="${TMP}/user-systemctl-calls" stub="${TMP}/user-systemctl"
+  cat >"$stub" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >>"${rec}"
+if [[ "\$*" == *aw-server.service* ]]; then exit 1; fi
+EOS
+  chmod +x "$stub"
+  bind_unix_socket "${TMP}/run/4242/bus"
+  setup_sudo_stub
+  run_aw_restart "${TMP}/run" "$stub"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"could not restart"*"aw-server.service; it will pick up the ActivityWatch upgrade"* ]]
+  [ "$(grep -c 'try-restart aw-server.service' "$rec")" -eq 1 ]
+  [ "$(grep -c 'try-restart aw-watcher-afk.service' "$rec")" -eq 1 ]
+  [ "$(grep -c 'try-restart aw-watcher-window.service' "$rec")" -eq 1 ]
 }
