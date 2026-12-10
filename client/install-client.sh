@@ -108,7 +108,11 @@ PCT_DPKG_QUERY="${PCT_DPKG_QUERY:-dpkg-query}"
 PCT_AGENT_PACKAGE="${PCT_AGENT_PACKAGE:-pct-client}"
 PCT_TIMEKPRA="${PCT_TIMEKPRA:-timekpra}"
 PCT_E2GUARDIAN="${PCT_E2GUARDIAN:-e2guardian}"
-PCT_AWSERVER="${PCT_AWSERVER:-aw-server}"
+# Optional explicit ActivityWatch binary override. When unset, the ActivityWatch
+# probe checks `${AW_PREFIX}/.pct-aw-version`, then the installed baseline binary
+# `${AW_PREFIX}/activitywatch/aw-server-rust/aw-server-rust`, then `aw-server-rust`
+# and `aw-server` on `$PATH`.
+PCT_AWSERVER="${PCT_AWSERVER:-}"
 # Explicit value overrides: when set, used verbatim instead of probing (handy
 # for tests and for installs where a probe can't see the tool).
 PCT_AGENT_VERSION="${PCT_AGENT_VERSION:-}"
@@ -263,13 +267,60 @@ pct_orch_detect_agent_version() {
     -W -f='${Version}' "$PCT_AGENT_PACKAGE"
 }
 
+# Detect the installed ActivityWatch version. Baseline installs extract the
+# release bundle under `${AW_PREFIX}` (default `/opt/activitywatch`) with a
+# `.pct-aw-version` stamp and `activitywatch/aw-server-rust/aw-server-rust`
+# binary — neither `aw-server` nor `aw-server-rust` is placed on `$PATH`.
+# Order: explicit override -> `.pct-aw-version` stamp -> installed
+# `aw-server-rust` binary -> explicit `$PCT_AWSERVER` (or `aw-server-rust` /
+# `aw-server` on `$PATH`). Always succeeds (empty string if undetected).
+pct_orch_detect_activitywatch_version() {
+  if [ -n "$PCT_ACTIVITYWATCH_VERSION" ]; then
+    printf '%s' "$PCT_ACTIVITYWATCH_VERSION" | pct_orch_version_token
+    return 0
+  fi
+  local prefix="${AW_PREFIX:-/opt/activitywatch}"
+  local stamp="${prefix}/.pct-aw-version"
+  local ver=""
+  if [ -r "$stamp" ]; then
+    ver="$(pct_orch_version_token <"$stamp" || true)"
+    if [ -n "$ver" ]; then
+      printf '%s' "$ver"
+      return 0
+    fi
+  fi
+  local installed_bin="${prefix}/activitywatch/aw-server-rust/aw-server-rust"
+  if [ -x "$installed_bin" ]; then
+    ver="$("$installed_bin" --version 2>/dev/null | pct_orch_version_token || true)"
+    if [ -n "$ver" ]; then
+      printf '%s' "$ver"
+      return 0
+    fi
+  fi
+  if [ -n "${PCT_AWSERVER:-}" ]; then
+    pct_orch_detect_version "" "$PCT_AWSERVER" --version
+    return 0
+  fi
+  local bin
+  for bin in aw-server-rust aw-server; do
+    if command -v "$bin" >/dev/null 2>&1; then
+      ver="$(pct_orch_detect_version "" "$bin" --version)"
+      if [ -n "$ver" ]; then
+        printf '%s' "$ver"
+        return 0
+      fi
+    fi
+  done
+  return 0
+}
+
 # The componentVersions JSON object for the managed tools, or the empty string
 # when none could be detected (the caller then omits the field entirely).
 pct_orch_build_component_versions_json() {
   local tk e2 aw
   tk="$(pct_orch_detect_version "$PCT_TIMEKPR_VERSION" "$PCT_TIMEKPRA" --version)"
   e2="$(pct_orch_detect_version "$PCT_E2GUARDIAN_VERSION" "$PCT_E2GUARDIAN" -v)"
-  aw="$(pct_orch_detect_version "$PCT_ACTIVITYWATCH_VERSION" "$PCT_AWSERVER" --version)"
+  aw="$(pct_orch_detect_activitywatch_version)"
   local parts=()
   [ -n "$tk" ] && parts+=("\"timekpr\":\"${tk}\"")
   [ -n "$e2" ] && parts+=("\"e2guardian\":\"${e2}\"")
@@ -639,6 +690,13 @@ pct_install_client() {
   shift 3
   local users=("$@")
 
+  # Propagate the effective SSH principal (`--ssh-user` or `PCT_SSH_USER`) into
+  # both `PCT_SSH_USER` and `PCT_AGENT_USER` so `pct_orch_provision_agent`,
+  # `pct_orch_authorize_key`, verify hints, and `self-test.sh` all target the
+  # same account rather than silently falling back to `pct-agent`.
+  PCT_SSH_USER="$ssh_user"
+  PCT_AGENT_USER="$ssh_user"
+
   local hostname
   hostname="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo unknown)"
 
@@ -711,7 +769,7 @@ pct_install_client() {
   fi
 
   # Step: self-test.
-  PCT_SUPERVISED_LIST="${users[*]}" pct_orch_self_test
+  PCT_AGENT_USER="$PCT_AGENT_USER" PCT_SUPERVISED_LIST="${users[*]}" pct_orch_self_test
 
   pct_ok "client enrolment complete for: ${users[*]}"
   if pct_is_dry_run; then
@@ -798,8 +856,11 @@ pct_orch_main() {
     esac
   done
 
-  # Surface the skip-enrol decision (flag or env) to pct_install_client.
+  # Surface the skip-enrol and ssh-user decisions (flag or env) to
+  # pct_install_client and any sourced/subprocess helpers.
   PCT_SKIP_ENROL="$skip_enrol"
+  PCT_SSH_USER="$ssh_user"
+  PCT_AGENT_USER="$ssh_user"
 
   # A real run hard-requires the server URL, a one-time token, and at least one
   # supervised user. --skip-enrol relaxes the first two (no dashboard is

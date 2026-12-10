@@ -124,10 +124,22 @@ plan() { # run the script in dry-run with the given args, capture the plan
   [[ "$output" == *"/e2guardianf1.conf"* ]]
 }
 
-@test "supervised user's written files are chowned back to the user" {
+@test "supervised user's home files are written unprivileged as the user (no root chown -R)" {
   plan --supervised-user alice
   [ "$status" -eq 0 ]
-  [[ "$output" == *"chown -R alice: "*"/.config"* ]]
+  [[ "$output" == *"sudo -u alice write "*"/.config/activitywatch/aw-server-rust/config.toml"* ]]
+  [[ "$output" == *"sudo -u alice write "*"/.config/systemd/user/aw-server.service"* ]]
+  [[ "$output" == *"sudo -u alice write "*"/Desktop/install-aw-browser-extension.md"* ]]
+  [[ "$output" != *"chown -R"* ]]
+}
+
+@test "plans enable --now for aw-server and enable for desktop watchers" {
+  plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"systemctl --user daemon-reload"* ]]
+  [[ "$output" == *"systemctl --user enable --now aw-server.service"* ]]
+  [[ "$output" == *"systemctl --user enable aw-watcher-afk.service"* ]]
+  [[ "$output" == *"systemctl --user enable aw-watcher-window.service"* ]]
 }
 
 @test "configures every supervised user for ActivityWatch and e2guardian" {
@@ -314,4 +326,191 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" == *"ActivityWatch units for carol"* ]]
   [[ "$output" == *"ActivityWatch units for dave"* ]]
+}
+
+# --- unprivileged per-user home writes & symlink rejection (#351 parity) ---
+
+# Helper: create a recording sudo stub that logs `-u <user>` and runs the
+# wrapped command unprivileged as the current test user.
+make_sudo_stub() {
+  local stub="$1" log="$2"
+  cat >"$stub" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${log}"
+if [ "\$1" = "-u" ]; then
+  shift 2
+fi
+if [ "\$1" = "--" ]; then
+  shift
+fi
+exec "\$@"
+EOS
+  chmod +x "$stub"
+}
+
+@test "per-user home writes drop privileges via sudo -u and write expected files (real)" {
+  local home="${TMP}/home/alice"
+  mkdir -p "$home"
+  local sudo_log="${TMP}/sudo.log" sudo_stub="${TMP}/sudo"
+  make_sudo_stub "$sudo_stub" "$sudo_log"
+
+  local src="${TMP}/timekpr-client.desktop"
+  printf '[Desktop Entry]\nExec=timekprc --indicator\nHidden=true\n' >"$src"
+
+  run env -u PCT_DRY_RUN PCT_SUDO="$sudo_stub" bash -c '
+    source "$1"
+    pct_aw_server_config "$2" alice
+    pct_aw_unit "$2" "aw-server" "/opt/aw/aw-server-rust" "AW server" alice
+    pct_timekpr_write_user_autostart "$3" "$2/.config/autostart/timekpr-client.desktop" alice "$2"
+  ' _ "$SCRIPT" "$home" "$src"
+  [ "$status" -eq 0 ]
+  [ -f "${home}/.config/activitywatch/aw-server-rust/config.toml" ]
+  [ -f "${home}/.config/systemd/user/aw-server.service" ]
+  [ -f "${home}/.config/autostart/timekpr-client.desktop" ]
+  # Every write went through sudo -u alice (never direct root writes).
+  [ "$(grep -c '^-u alice ' "$sudo_log")" -eq 3 ]
+}
+
+@test "rejects a child-planted leaf symlink without touching the symlink target (real)" {
+  local home="${TMP}/home/alice"
+  local victim="${TMP}/root-owned-victim"
+  printf 'ORIGINAL\n' >"$victim"
+  mkdir -p "${home}/.config/activitywatch/aw-server-rust"
+  ln -s "$victim" "${home}/.config/activitywatch/aw-server-rust/config.toml"
+
+  local sudo_log="${TMP}/sudo.log" sudo_stub="${TMP}/sudo"
+  make_sudo_stub "$sudo_stub" "$sudo_log"
+
+  run env -u PCT_DRY_RUN PCT_SUDO="$sudo_stub" bash -c '
+    source "$1"
+    pct_aw_server_config "$2" alice
+  ' _ "$SCRIPT" "$home"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"refusing to follow symlink"* ]]
+  [ "$(cat "$victim")" = "ORIGINAL" ]
+}
+
+@test "rejects a child-planted intermediate directory symlink (real)" {
+  local home="${TMP}/home/alice"
+  local outside="${TMP}/outside-etc"
+  mkdir -p "${home}/.config" "$outside"
+  ln -s "$outside" "${home}/.config/systemd"
+
+  local sudo_log="${TMP}/sudo.log" sudo_stub="${TMP}/sudo"
+  make_sudo_stub "$sudo_stub" "$sudo_log"
+
+  run env -u PCT_DRY_RUN PCT_SUDO="$sudo_stub" bash -c '
+    source "$1"
+    pct_aw_unit "$2" "aw-server" "/opt/aw/aw-server-rust" "AW server" alice
+  ' _ "$SCRIPT" "$home"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"refusing to follow symlink"* ]]
+  [ ! -e "${outside}/user/aw-server.service" ]
+}
+
+@test "autostart writer rejects a symlinked ~/.config/autostart directory (real)" {
+  local home="${TMP}/home/alice"
+  local outside="${TMP}/outside-autostart"
+  mkdir -p "${home}/.config" "$outside"
+  ln -s "$outside" "${home}/.config/autostart"
+
+  local src="${TMP}/timekpr-client.desktop"
+  printf '[Desktop Entry]\nExec=timekprc --indicator\n' >"$src"
+
+  local sudo_log="${TMP}/sudo.log" sudo_stub="${TMP}/sudo"
+  make_sudo_stub "$sudo_stub" "$sudo_log"
+
+  run env -u PCT_DRY_RUN PCT_SUDO="$sudo_stub" bash -c '
+    source "$1"
+    pct_timekpr_write_user_autostart "$3" "$2/.config/autostart/timekpr-client.desktop" alice "$2"
+  ' _ "$SCRIPT" "$home" "$src"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"refusing to follow symlink"* ]]
+  [ ! -e "${outside}/timekpr-client.desktop" ]
+}
+
+# --- ActivityWatch systemd --user bus vs fresh-install fallback ------------
+
+@test "pct_aw_enable_user_units starts aw-server when user systemd bus exists (real)" {
+  command -v python3 >/dev/null 2>&1 || skip "python3 needed to bind a UNIX domain socket"
+  local home="${TMP}/home/alice"
+  local run_dir="${TMP}/run-user"
+  mkdir -p "$home" "${run_dir}/1001"
+  python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "${run_dir}/1001/bus"
+
+  local sudo_log="${TMP}/sudo.log" sudo_stub="${TMP}/sudo"
+  make_sudo_stub "$sudo_stub" "$sudo_log"
+  local loginctl_log="${TMP}/loginctl.log" loginctl_stub="${TMP}/loginctl"
+  printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n' "$loginctl_log" >"$loginctl_stub"
+  local systemctl_log="${TMP}/systemctl.log" systemctl_stub="${TMP}/systemctl"
+  printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n' "$systemctl_log" >"$systemctl_stub"
+  chmod +x "$loginctl_stub" "$systemctl_stub"
+
+  run env -u PCT_DRY_RUN \
+    PCT_SUDO="$sudo_stub" \
+    PCT_LOGINCTL="$loginctl_stub" \
+    PCT_SYSTEMCTL="$systemctl_stub" \
+    PCT_RUN_USER_DIR="$run_dir" \
+    PCT_USER_BUS_WAIT_ATTEMPTS=0 \
+    bash -c 'source "$1"; pct_aw_enable_user_units alice "$2" 1001' _ "$SCRIPT" "$home"
+  [ "$status" -eq 0 ]
+  grep -qxF 'enable-linger alice' "$loginctl_log"
+  grep -qxF -- '--user daemon-reload' "$systemctl_log"
+  grep -qxF -- '--user enable --now aw-server.service' "$systemctl_log"
+  grep -qxF -- '--user enable aw-watcher-afk.service' "$systemctl_log"
+  grep -qxF -- '--user enable aw-watcher-window.service' "$systemctl_log"
+}
+
+@test "pct_aw_enable_user_units creates enable symlinks without aborting when no user bus exists (real)" {
+  local home="${TMP}/home/alice"
+  local run_dir="${TMP}/run-user"
+  mkdir -p "$home" "$run_dir"
+
+  local sudo_log="${TMP}/sudo.log" sudo_stub="${TMP}/sudo"
+  make_sudo_stub "$sudo_stub" "$sudo_log"
+  local loginctl_stub="${TMP}/loginctl"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$loginctl_stub"
+  chmod +x "$loginctl_stub"
+
+  run env -u PCT_DRY_RUN \
+    PCT_SUDO="$sudo_stub" \
+    PCT_LOGINCTL="$loginctl_stub" \
+    PCT_RUN_USER_DIR="$run_dir" \
+    PCT_USER_BUS_WAIT_ATTEMPTS=0 \
+    bash -c 'source "$1"; pct_aw_enable_user_units alice "$2" 1001' _ "$SCRIPT" "$home"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no active systemd --user bus"* ]]
+  [ -L "${home}/.config/systemd/user/default.target.wants/aw-server.service" ]
+  [ "$(readlink "${home}/.config/systemd/user/default.target.wants/aw-server.service")" = "../aw-server.service" ]
+  [ -L "${home}/.config/systemd/user/default.target.wants/aw-watcher-afk.service" ]
+  [ -L "${home}/.config/systemd/user/default.target.wants/aw-watcher-window.service" ]
+}
+
+@test "pct_aw_enable_user_units falls back to symlinks if systemctl --user fails (real)" {
+  command -v python3 >/dev/null 2>&1 || skip "python3 needed to bind a UNIX domain socket"
+  local home="${TMP}/home/alice"
+  local run_dir="${TMP}/run-user"
+  mkdir -p "$home" "${run_dir}/1001"
+  python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "${run_dir}/1001/bus"
+
+  local sudo_log="${TMP}/sudo.log" sudo_stub="${TMP}/sudo"
+  make_sudo_stub "$sudo_stub" "$sudo_log"
+  local loginctl_stub="${TMP}/loginctl"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$loginctl_stub"
+  local systemctl_stub="${TMP}/systemctl"
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$systemctl_stub"
+  chmod +x "$loginctl_stub" "$systemctl_stub"
+
+  run env -u PCT_DRY_RUN \
+    PCT_SUDO="$sudo_stub" \
+    PCT_LOGINCTL="$loginctl_stub" \
+    PCT_SYSTEMCTL="$systemctl_stub" \
+    PCT_RUN_USER_DIR="$run_dir" \
+    PCT_USER_BUS_WAIT_ATTEMPTS=0 \
+    bash -c 'source "$1"; pct_aw_enable_user_units alice "$2" 1001' _ "$SCRIPT" "$home"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"did not answer"* ]]
+  [ -L "${home}/.config/systemd/user/default.target.wants/aw-server.service" ]
+  [ -L "${home}/.config/systemd/user/default.target.wants/aw-watcher-afk.service" ]
+  [ -L "${home}/.config/systemd/user/default.target.wants/aw-watcher-window.service" ]
 }

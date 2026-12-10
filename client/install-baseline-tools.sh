@@ -140,9 +140,18 @@ E2G_PCT_DIR="${E2G_PCT_DIR:-${E2G_DIR}/pct.d}"
 # named to match self-test.sh's PCT_SSHD_SERVICE so the two stay in lockstep.
 PCT_SSHD_SERVICE="${PCT_SSHD_SERVICE:-ssh.service}"
 
-# The systemctl binary, overridable so the bats suite can point it at a recorder
-# stub and assert which units get (re)started without a live systemd.
+# The systemctl, loginctl, and sudo binaries, overridable so the bats suite can
+# point them at recorder stubs without root or a live systemd.
 PCT_SYSTEMCTL="${PCT_SYSTEMCTL:-systemctl}"
+PCT_LOGINCTL="${PCT_LOGINCTL:-loginctl}"
+PCT_SUDO="${PCT_SUDO:-sudo}"
+
+# Per-user systemd runtime directory root and wait knobs for the user bus after
+# `loginctl enable-linger` (overridable so bats tests can exercise both the
+# active-bus and no-bus-yet paths without sleeping or touching /run/user).
+PCT_RUN_USER_DIR="${PCT_RUN_USER_DIR:-/run/user}"
+PCT_USER_BUS_WAIT_ATTEMPTS="${PCT_USER_BUS_WAIT_ATTEMPTS:-5}"
+PCT_USER_BUS_WAIT_DELAY="${PCT_USER_BUS_WAIT_DELAY:-1}"
 
 # Restart/reload a system unit to APPLY a config change, but only when the config
 # actually changed across this run. `before` is a pct_file_checksum captured
@@ -288,7 +297,9 @@ pct_baseline_add_repositories() {
 
 # True if a .deb package is already installed.
 pct_pkg_installed() {
-  dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"
+  local status
+  status="$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)"
+  [[ "$status" == *"install ok installed"* ]]
 }
 
 pct_baseline_install_packages() {
@@ -418,20 +429,166 @@ pct_baseline_configure_timekpr() {
   fi
 }
 
+# --- unprivileged per-user home file helpers (#351 parity) ------------------
+#
+# SECURITY: Never write directly as root into a supervised (child) user's home
+# directory, and never run root `chown -R` over `~/.config`. A child controls
+# their own `$HOME` and could plant a symlink (e.g. `~/.config/systemd/user ->
+# /etc` or `aw-server.service -> /etc/cron.d/pwn`) to trick a root-run
+# install/re-run into overwriting or chowning root-owned files (mirrors #351).
+#
+# Two defences, applied together:
+#   1. Drop privileges to `$user` via `sudo -u "$user"` for every mkdir/write/
+#      symlink operation inside `$HOME`, so kernel DAC confines any access to
+#      paths `$user` already owns — and created files inherit `$user`'s owner
+#      without any root `chown`.
+#   2. Explicitly reject symlinks at every path component below `$home` (and at
+#      the target/parent itself), then stage via `mktemp` + atomic `mv -f`.
+#
+# When `$user` is empty (direct unit-test invocation of helper functions without
+# a user account), the same symlink-checked atomic write runs as the current
+# unprivileged user.
+pct_write_user_file() {
+  local user="$1" dest="$2" home="${3:-}"
+  if pct_is_dry_run; then
+    if [ -n "$user" ]; then
+      printf '%s %s -u %s write %s\n' "$PCT_DRYRUN_PREFIX" "$PCT_SUDO" "$user" "$dest" >&2
+    else
+      printf '%s write %s\n' "$PCT_DRYRUN_PREFIX" "$dest" >&2
+    fi
+    cat >/dev/null
+    return 0
+  fi
+
+  local helper
+  IFS= read -r -d '' helper <<'PCT_USER_WRITE_EOF' || true
+set -euo pipefail
+dest="$1"
+base="${2:-}"
+if [ -n "$base" ] && [[ "$dest" == "${base}/"* ]]; then
+  rel="${dest#"${base}/"}"
+  cur="$base"
+  IFS=/ read -ra parts <<<"$rel"
+  for part in "${parts[@]}"; do
+    [ -n "$part" ] || continue
+    cur="${cur}/${part}"
+    if [ -L "$cur" ]; then
+      printf 'pct: [error] refusing to follow symlink: %s\n' "$cur" >&2
+      exit 1
+    fi
+  done
+fi
+dir="$(dirname "$dest")"
+if [ -L "$dir" ]; then
+  printf 'pct: [error] refusing to follow symlink: %s\n' "$dir" >&2
+  exit 1
+fi
+if [ -L "$dest" ]; then
+  printf 'pct: [error] refusing to follow symlink: %s\n' "$dest" >&2
+  exit 1
+fi
+mkdir -p "$dir"
+tmp="$(mktemp "${dir}/.pct-tmp.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+cat >"$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" "$dest"
+trap - EXIT
+PCT_USER_WRITE_EOF
+
+  if [ -n "$user" ]; then
+    "$PCT_SUDO" -u "$user" -- bash -c "$helper" _ "$dest" "$home"
+  else
+    bash -c "$helper" _ "$dest" "$home"
+  fi
+}
+
+# Create a `default.target.wants/<svc>.service -> ../<svc>.service` enable
+# symlink as `$user` when no systemd --user bus is available yet (e.g. fresh
+# install for a user who has never logged in). Same privilege-drop + symlink
+# component checks as pct_write_user_file so root never touches `$HOME`.
+pct_aw_enable_unit_symlink() {
+  local user="$1" home="$2" svc="$3"
+  local wants_dir="${home}/.config/systemd/user/default.target.wants"
+  local link_path="${wants_dir}/${svc}.service"
+  local target="../${svc}.service"
+
+  if pct_is_dry_run; then
+    printf '%s %s -u %s ln -sfn %s %s\n' \
+      "$PCT_DRYRUN_PREFIX" "$PCT_SUDO" "$user" "$target" "$link_path" >&2
+    return 0
+  fi
+
+  local helper
+  IFS= read -r -d '' helper <<'PCT_USER_SYMLINK_EOF' || true
+set -euo pipefail
+wants_dir="$1"
+link_path="$2"
+target="$3"
+base="${4:-}"
+if [ -n "$base" ] && [[ "$wants_dir" == "${base}/"* ]]; then
+  rel="${wants_dir#"${base}/"}"
+  cur="$base"
+  IFS=/ read -ra parts <<<"$rel"
+  for part in "${parts[@]}"; do
+    [ -n "$part" ] || continue
+    cur="${cur}/${part}"
+    if [ -L "$cur" ]; then
+      printf 'pct: [error] refusing to follow symlink: %s\n' "$cur" >&2
+      exit 1
+    fi
+  done
+fi
+if [ -L "$wants_dir" ]; then
+  printf 'pct: [error] refusing to follow symlink: %s\n' "$wants_dir" >&2
+  exit 1
+fi
+mkdir -p "$wants_dir"
+ln -sfn "$target" "$link_path"
+PCT_USER_SYMLINK_EOF
+
+  if [ -n "$user" ]; then
+    "$PCT_SUDO" -u "$user" -- bash -c "$helper" _ "$wants_dir" "$link_path" "$target" "$home"
+  else
+    bash -c "$helper" _ "$wants_dir" "$link_path" "$target" "$home"
+  fi
+}
+
+# Wait briefly for a user's systemd runtime D-Bus socket to appear after
+# `loginctl enable-linger` triggers `user@<uid>.service`. Returns 0 if the
+# socket exists, 1 otherwise.
+pct_wait_for_user_bus() {
+  local bus="$1"
+  local attempts="${PCT_USER_BUS_WAIT_ATTEMPTS:-5}"
+  local delay="${PCT_USER_BUS_WAIT_DELAY:-1}"
+  local i=0
+  while [ ! -S "$bus" ] && [ "$i" -lt "$attempts" ]; do
+    sleep "$delay"
+    i=$((i + 1))
+  done
+  [ -S "$bus" ]
+}
+
 # --- step: Timekpr-nExT client indicator autostart (per supervised user) ----
 
-# Copy the package's client-indicator autostart entry to `dest`, forcing it
+# Render the package's client-indicator autostart entry to stdout, forcing it
 # enabled (stripping any Hidden / X-GNOME-Autostart-enabled lines and appending
-# the enabled forms). Factored out so it is unit-testable without resolving a
-# real user's home. Copying the package's own .desktop keeps its `Exec` correct
-# across upgrades; the force-enable defends against a stale per-user override.
+# the enabled forms).
+pct_timekpr_render_user_autostart() {
+  local src="$1"
+  grep -viE '^[[:space:]]*(Hidden|X-GNOME-Autostart-enabled)[[:space:]]*=' "$src" || true
+  printf 'Hidden=false\nX-GNOME-Autostart-enabled=true\n'
+}
+
+# Copy the package's client-indicator autostart entry to `dest`, forcing it
+# enabled and writing unprivileged as `user` (when supplied) so root never
+# follows a child-planted symlink inside `$HOME`. Factored out so it is
+# unit-testable without resolving a real user's home. Copying the package's own
+# .desktop keeps its `Exec` correct across upgrades; the force-enable defends
+# against a stale per-user override.
 pct_timekpr_write_user_autostart() {
-  local src="$1" dest="$2"
-  mkdir -p "$(dirname "$dest")"
-  {
-    grep -viE '^[[:space:]]*(Hidden|X-GNOME-Autostart-enabled)[[:space:]]*=' "$src" || true
-    printf 'Hidden=false\nX-GNOME-Autostart-enabled=true\n'
-  } >"$dest"
+  local src="$1" dest="$2" user="${3:-}" home="${4:-}"
+  pct_timekpr_render_user_autostart "$src" | pct_write_user_file "$user" "$dest" "$home"
 }
 
 pct_baseline_configure_timekpr_client() {
@@ -457,8 +614,7 @@ pct_baseline_configure_timekpr_client() {
       pct_warn "no system autostart entry ${PCT_TIMEKPR_AUTOSTART_SRC}; is timekpr-next installed? the time-left indicator may not appear for ${user}"
       continue
     fi
-    pct_timekpr_write_user_autostart "$PCT_TIMEKPR_AUTOSTART_SRC" "$dest"
-    pct_chown_user "$user" "${home}/.config/autostart"
+    pct_timekpr_write_user_autostart "$PCT_TIMEKPR_AUTOSTART_SRC" "$dest" "$user" "$home"
   done
 }
 
@@ -466,18 +622,19 @@ pct_baseline_configure_timekpr_client() {
 
 # Write the aw-server config that binds it to loopback only. The dashboard
 # pulls telemetry over an SSH tunnel; aw-server is never network-exposed
-# (docs/architecture.md).
+# (docs/architecture.md). Written as `$user` when provided (never as root).
 pct_aw_server_config() {
-  local home="$1"
+  local home="$1" user="${2:-}"
   printf '# Managed by pct install-baseline-tools.sh — loopback-only baseline.\n[server]\nhost = "%s"\nport = %s\n' \
     "$AW_HOST" "$AW_PORT" |
-    pct_write_file "${home}/.config/activitywatch/aw-server-rust/config.toml"
+    pct_write_user_file "$user" "${home}/.config/activitywatch/aw-server-rust/config.toml" "$home"
 }
 
-# Write one `systemd --user` unit for a supervised user.
+# Write one `systemd --user` unit for a supervised user (as `$user` when
+# provided, never as root).
 pct_aw_unit() {
-  local home="$1" name="$2" exec_path="$3" desc="$4"
-  pct_write_file "${home}/.config/systemd/user/${name}.service" <<EOF
+  local home="$1" name="$2" exec_path="$3" desc="$4" user="${5:-}"
+  pct_write_user_file "$user" "${home}/.config/systemd/user/${name}.service" "$home" <<EOF
 # Managed by pct install-baseline-tools.sh — ActivityWatch ${AW_VERSION} baseline.
 # Phase 6 Ansible (#91) owns upgrades and any changes beyond this baseline.
 [Unit]
@@ -491,6 +648,82 @@ Restart=on-failure
 [Install]
 WantedBy=default.target
 EOF
+}
+
+# Enable (and for display-independent aw-server, start) the ActivityWatch
+# `systemd --user` units for one supervised user.
+#
+# `loginctl enable-linger` starts `user@<uid>.service` asynchronously, and on a
+# fresh install for a user who has never logged in yet `/run/user/<uid>/bus` may
+# not exist immediately (or at all on a container/headless host). Running
+# `systemctl --user` without a bus aborts under `set -e`, and enabling without
+# `--now` leaves `aw-server` stopped so `self-test.sh` fails `:5600`.
+#
+# Strategy:
+#   - Wait briefly for `/run/user/<uid>/bus` after `enable-linger`.
+#   - When the user bus is available: `daemon-reload`, `enable --now aw-server`
+#     (display-independent), and `enable` the two desktop watchers. Any
+#     unexpected bus failure falls back to enable symlinks with a warning.
+#   - When no user bus exists yet: create the standard `default.target.wants/`
+#     enable symlinks as `$user` and emit a non-fatal notice (the units will
+#     start automatically on the user's first login or reboot).
+pct_aw_enable_user_units() {
+  local user="$1" home="$2" uid="$3"
+  local runtime_dir="${PCT_RUN_USER_DIR}/${uid}"
+  local bus_path="${runtime_dir}/bus"
+  local svc
+
+  pct_run "$PCT_LOGINCTL" enable-linger "$user"
+
+  if pct_is_dry_run; then
+    pct_run "$PCT_SUDO" -u "$user" env \
+      "XDG_RUNTIME_DIR=${runtime_dir}" \
+      "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
+      "$PCT_SYSTEMCTL" --user daemon-reload
+    pct_run "$PCT_SUDO" -u "$user" env \
+      "XDG_RUNTIME_DIR=${runtime_dir}" \
+      "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
+      "$PCT_SYSTEMCTL" --user enable --now aw-server.service
+    for svc in aw-watcher-afk aw-watcher-window; do
+      pct_run "$PCT_SUDO" -u "$user" env \
+        "XDG_RUNTIME_DIR=${runtime_dir}" \
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
+        "$PCT_SYSTEMCTL" --user enable "${svc}.service"
+    done
+    return 0
+  fi
+
+  if [ -n "$uid" ] && pct_wait_for_user_bus "$bus_path"; then
+    if "$PCT_SUDO" -u "$user" env \
+      "XDG_RUNTIME_DIR=${runtime_dir}" \
+      "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
+      "$PCT_SYSTEMCTL" --user daemon-reload; then
+      if ! "$PCT_SUDO" -u "$user" env \
+        "XDG_RUNTIME_DIR=${runtime_dir}" \
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
+        "$PCT_SYSTEMCTL" --user enable --now aw-server.service; then
+        pct_warn "could not start aw-server.service for '${user}' via user bus; falling back to enable symlink"
+        pct_aw_enable_unit_symlink "$user" "$home" "aw-server"
+      fi
+      for svc in aw-watcher-afk aw-watcher-window; do
+        if ! "$PCT_SUDO" -u "$user" env \
+          "XDG_RUNTIME_DIR=${runtime_dir}" \
+          "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
+          "$PCT_SYSTEMCTL" --user enable "${svc}.service"; then
+          pct_warn "could not enable ${svc}.service for '${user}' via user bus; falling back to enable symlink"
+          pct_aw_enable_unit_symlink "$user" "$home" "$svc"
+        fi
+      done
+      return 0
+    fi
+    pct_warn "user systemd bus for '${user}' did not answer; enabling ActivityWatch units via symlinks (aw-server will start on ${user}'s next login or reboot)"
+  else
+    pct_warn "no active systemd --user bus at ${bus_path} for '${user}' (user has not logged in yet); enabling ActivityWatch units via symlinks — aw-server will start on ${user}'s next login or reboot"
+  fi
+
+  for svc in aw-server aw-watcher-afk aw-watcher-window; do
+    pct_aw_enable_unit_symlink "$user" "$home" "$svc"
+  done
 }
 
 pct_baseline_configure_activitywatch() {
@@ -507,21 +740,23 @@ pct_baseline_configure_activitywatch() {
     local uid
     uid="$(id -u "$user" 2>/dev/null || true)"
 
+    # All writes inside `$home` drop privileges to `$user` and refuse symlinks
+    # (no root writes into child-owned dirs and no root `chown -R`).
     # aw-server bound to loopback only.
-    pct_aw_server_config "$home"
+    pct_aw_server_config "$home" "$user"
 
     pct_aw_unit "$home" "aw-server" \
       "${AW_PREFIX}/activitywatch/aw-server-rust/aw-server-rust --host ${AW_HOST} --port ${AW_PORT}" \
-      "ActivityWatch server (loopback only)"
+      "ActivityWatch server (loopback only)" "$user"
     pct_aw_unit "$home" "aw-watcher-afk" \
       "${AW_PREFIX}/activitywatch/aw-watcher-afk/aw-watcher-afk" \
-      "ActivityWatch AFK watcher"
+      "ActivityWatch AFK watcher" "$user"
     pct_aw_unit "$home" "aw-watcher-window" \
       "${AW_PREFIX}/activitywatch/aw-watcher-window/aw-watcher-window" \
-      "ActivityWatch window watcher"
+      "ActivityWatch window watcher" "$user"
 
     # The browser extension can't be installed unattended; leave a note.
-    pct_write_file "${home}/Desktop/install-aw-browser-extension.md" <<'EOF'
+    pct_write_user_file "$user" "${home}/Desktop/install-aw-browser-extension.md" "$home" <<'EOF'
 # Install the ActivityWatch browser extension
 
 ActivityWatch tracks application/window time automatically, but accurate
@@ -534,21 +769,10 @@ It talks only to your local ActivityWatch server (127.0.0.1:5600) — nothing
 leaves this machine until the dashboard pulls it over a secure tunnel.
 EOF
 
-    # We wrote those files as root; hand them back to the user so aw-server
-    # (and `systemctl --user`) can read/write its own config + DB.
-    pct_chown_user "$user" "${home}/.config"
-    pct_chown_user "$user" "${home}/Desktop/install-aw-browser-extension.md"
-
-    # Linger so the user manager runs without an active login; then enable the
-    # units. They start on the user's next graphical login (aw-watcher-window /
-    # -afk need a desktop session anyway), or immediately once that session is
-    # up — `enable` here just makes them persistent.
-    pct_run loginctl enable-linger "$user"
-    local svc
-    for svc in aw-server aw-watcher-afk aw-watcher-window; do
-      pct_run sudo -u "$user" XDG_RUNTIME_DIR="/run/user/${uid}" \
-        systemctl --user enable "${svc}.service"
-    done
+    # Enable lingering + per-user units (starting aw-server immediately when the
+    # user's systemd bus is available, or falling back to enable symlinks when
+    # the user has never logged in yet).
+    pct_aw_enable_user_units "$user" "$home" "$uid"
   done
 }
 
