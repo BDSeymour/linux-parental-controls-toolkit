@@ -83,10 +83,12 @@ PCT_TIMEKPR_USE_PPA="${PCT_TIMEKPR_USE_PPA:-0}"
 # hitting Launchpad. Set PCT_TIMEKPR_MIRROR_URL=none|disabled|0 to opt out.
 PCT_TIMEKPR_MIRROR_URL="${PCT_TIMEKPR_MIRROR_URL:-}"
 PCT_TIMEKPR_MIRROR_PROBE_URL="${PCT_TIMEKPR_MIRROR_PROBE_URL:-}"
+PCT_TIMEKPR_MIRROR_REQUIRE_SHA256="${PCT_TIMEKPR_MIRROR_REQUIRE_SHA256:-0}"
 PCT_MIRROR_FETCH_TIMEOUT="${PCT_MIRROR_FETCH_TIMEOUT:-30}"
 PCT_CURL="${PCT_CURL:-curl}"
 PCT_APT_GET="${PCT_APT_GET:-apt-get}"
 PCT_DPKG_QUERY="${PCT_DPKG_QUERY:-dpkg-query}"
+PCT_DPKG_DEB="${PCT_DPKG_DEB:-dpkg-deb}"
 
 PCT_TIMEKPR_MIRROR_ACTIVE=0
 PCT_TIMEKPR_MIRROR_ACTIVE_URL=""
@@ -212,61 +214,68 @@ pct_apply_change() {
 # --- step: apt repositories & server mirror --------------------------------
 
 pct_mirror_valid_url() {
-  local re='^https?://[^[:space:]"'\''<>]+$'
+  local re='^https?://[^[:space:]"'\''<>?#@[:cntrl:]]+$'
   [[ "$1" =~ $re ]]
 }
 
-pct_mirror_valid_package() {
-  case "$1" in
-  timekpr-next | timekpr-next-beta) return 0 ;;
+pct_mirror_is_opted_out() {
+  case "${1:-}" in
+  none | disabled | 0 | false | no) return 0 ;;
   *) return 1 ;;
   esac
 }
 
-pct_mirror_valid_version() {
-  local re='^[A-Za-z0-9._+~:-]{1,64}$'
-  [[ "$1" =~ $re ]]
+# Validate package, version, .deb basename, and optional sha256 against strict allowlists.
+pct_mirror_validate_fields() {
+  local pkg="$1" ver="$2" name="$3" sha256="${4:-}"
+  local ver_re='^[A-Za-z0-9._+~:-]{1,64}$'
+  local file_re='^[A-Za-z0-9][A-Za-z0-9._+~-]*\.deb$'
+  local sha_re='^[0-9a-fA-F]{64}$'
+  case "$pkg" in
+  timekpr-next | timekpr-next-beta) ;;
+  *)
+    pct_err "timekpr mirror has invalid package '${pkg}'"
+    return 1
+    ;;
+  esac
+  [[ "$ver" =~ $ver_re ]] || {
+    pct_err "timekpr mirror has invalid version '${ver}'"
+    return 1
+  }
+  { [[ "$name" =~ $file_re ]] && [[ "$name" != *".."* ]] && [[ "$name" == "${pkg}_"* ]]; } || {
+    pct_err "timekpr mirror has unsafe filename '${name}'"
+    return 1
+  }
+  if [ -n "$sha256" ] && [[ ! "$sha256" =~ $sha_re ]]; then
+    pct_err "timekpr mirror has invalid sha256"
+    return 1
+  fi
 }
 
-pct_mirror_valid_deb_filename() {
-  local name="$1" pkg="$2"
-  local re='^[A-Za-z0-9][A-Za-z0-9._+~-]*\.deb$'
-  [[ "$name" =~ $re ]] && [[ "$name" != *".."* ]] && [[ "$name" == "${pkg}_"* ]]
-}
-
-pct_mirror_valid_sha256() {
-  local re='^[0-9a-fA-F]{64}$'
-  [[ "$1" =~ $re ]]
+pct_mirror_activate() {
+  PCT_TIMEKPR_MIRROR_ACTIVE=1
+  PCT_TIMEKPR_MIRROR_ACTIVE_URL="$1"
+  pct_ok "Timekpr-nExT mirror active at ${1} (${PCT_TIMEKPR_MIRROR_PKG} ${PCT_TIMEKPR_MIRROR_VER}); skipping Launchpad PPA"
 }
 
 # Parse and validate a mirror manifest JSON payload ({package,version,filename,sha256?}).
 pct_baseline_parse_mirror_manifest() {
   local json="$1"
-  local pkg ver file sha256 sha_present=0 sha_re='\"sha256\"[[:space:]]*:[[:space:]]*([^,[:space:]\}]+)'
+  local pkg ver file sha256 sha_re='\"sha256\"[[:space:]]*:[[:space:]]*([^,[:space:]\}]+)'
   pkg="$(printf '%s' "$json" | pct_json_string package)"
   ver="$(printf '%s' "$json" | pct_json_string version)"
   file="$(printf '%s' "$json" | pct_json_string filename)"
   sha256="$(printf '%s' "$json" | pct_json_string sha256)"
-  if [[ "$json" =~ $sha_re ]] && [ "${BASH_REMATCH[1]}" != "null" ]; then
-    sha_present=1
+  if [[ "$json" =~ $sha_re ]] && [ "${BASH_REMATCH[1]}" != "null" ] && [ -z "$sha256" ]; then
+    pct_err "timekpr mirror has invalid sha256"
+    return 1
+  fi
+  if [ -z "$sha256" ] && pct_is_true "$PCT_TIMEKPR_MIRROR_REQUIRE_SHA256"; then
+    pct_err "timekpr mirror manifest omitted required sha256"
+    return 1
   fi
 
-  pct_mirror_valid_package "$pkg" || {
-    pct_err "timekpr mirror manifest has invalid package '${pkg}'"
-    return 1
-  }
-  pct_mirror_valid_version "$ver" || {
-    pct_err "timekpr mirror manifest has invalid version '${ver}'"
-    return 1
-  }
-  pct_mirror_valid_deb_filename "$file" "$pkg" || {
-    pct_err "timekpr mirror manifest has unsafe filename '${file}'"
-    return 1
-  }
-  if [ "$sha_present" -eq 1 ] && ! pct_mirror_valid_sha256 "$sha256"; then
-    pct_err "timekpr mirror manifest has invalid sha256"
-    return 1
-  fi
+  pct_mirror_validate_fields "$pkg" "$ver" "$file" "$sha256" || return 1
 
   PCT_TIMEKPR_MIRROR_PKG="$pkg"
   PCT_TIMEKPR_MIRROR_VER="$ver"
@@ -276,7 +285,7 @@ pct_baseline_parse_mirror_manifest() {
 
 # Probe <mirror>/manifest.json. On 200 with a valid manifest, activates the
 # mirror path so Launchpad PPA setup and distro timekpr-next are skipped. On
-# 404/503/unreachable/unset, leaves PCT_TIMEKPR_MIRROR_ACTIVE=0 (fallback).
+# 404/503/unreachable/unset (or bad 200 on implicit probe), falls back cleanly.
 pct_baseline_probe_timekpr_mirror() {
   PCT_TIMEKPR_MIRROR_ACTIVE=0
   PCT_TIMEKPR_MIRROR_ACTIVE_URL=""
@@ -286,34 +295,28 @@ pct_baseline_probe_timekpr_mirror() {
   PCT_TIMEKPR_MIRROR_SHA256=""
 
   local mirror_url="" explicit=0
-  case "${PCT_TIMEKPR_MIRROR_URL:-}" in
-  "")
-    if [ -n "${PCT_TIMEKPR_MIRROR_PROBE_URL:-}" ]; then
-      mirror_url="${PCT_TIMEKPR_MIRROR_PROBE_URL%/}"
-      explicit=0
-    else
-      return 0
-    fi
-    ;;
-  none | disabled | 0 | false | no)
+  if pct_mirror_is_opted_out "${PCT_TIMEKPR_MIRROR_URL:-}"; then
     pct_log "Timekpr-nExT mirror disabled via PCT_TIMEKPR_MIRROR_URL=${PCT_TIMEKPR_MIRROR_URL}"
     return 0
-    ;;
-  *)
+  elif [ -n "${PCT_TIMEKPR_MIRROR_URL:-}" ]; then
     mirror_url="${PCT_TIMEKPR_MIRROR_URL%/}"
     explicit=1
-    ;;
-  esac
+  elif [ -n "${PCT_TIMEKPR_MIRROR_PROBE_URL:-}" ]; then
+    mirror_url="${PCT_TIMEKPR_MIRROR_PROBE_URL%/}"
+    explicit=0
+  else
+    return 0
+  fi
 
   if ! pct_mirror_valid_url "$mirror_url"; then
-    pct_err "invalid timekpr mirror URL '${mirror_url}' (must be http:// or https://)"
+    pct_err "invalid timekpr mirror URL '${mirror_url}' (must be http:// or https:// without query/fragment/userinfo)"
     return 1
   fi
 
   local manifest_url="${mirror_url}/manifest.json"
   if pct_is_dry_run; then
     printf '%s %s\n' "$PCT_DRYRUN_PREFIX" \
-      "${PCT_CURL} --silent --show-error --max-time ${PCT_MIRROR_FETCH_TIMEOUT} ${manifest_url}" >&2
+      "${PCT_CURL} --silent --show-error --max-time ${PCT_MIRROR_FETCH_TIMEOUT} -- ${manifest_url}" >&2
     local fake="${PCT_FAKE_MIRROR_MANIFEST:-}"
     if [ "$fake" = "404" ] || [ "$fake" = "503" ] || [ "$fake" = "disabled" ]; then
       pct_log "no cached timekpr mirror at ${manifest_url} (HTTP ${fake}); falling back to distro/PPA"
@@ -326,10 +329,14 @@ pct_baseline_probe_timekpr_mirror() {
       fi
       fake='{"package":"timekpr-next","version":"0.5.5","filename":"timekpr-next_0.5.5_all.deb"}'
     fi
-    pct_baseline_parse_mirror_manifest "$fake" || return 1
-    PCT_TIMEKPR_MIRROR_ACTIVE=1
-    PCT_TIMEKPR_MIRROR_ACTIVE_URL="$mirror_url"
-    pct_ok "Timekpr-nExT mirror active at ${mirror_url} (${PCT_TIMEKPR_MIRROR_PKG} ${PCT_TIMEKPR_MIRROR_VER}); skipping Launchpad PPA"
+    if ! pct_baseline_parse_mirror_manifest "$fake"; then
+      [ "$explicit" -eq 0 ] && {
+        pct_warn "invalid timekpr mirror manifest at ${manifest_url}; falling back to distro/PPA"
+        return 0
+      }
+      return 1
+    fi
+    pct_mirror_activate "$mirror_url"
     return 0
   fi
 
@@ -339,21 +346,25 @@ pct_baseline_probe_timekpr_mirror() {
     --max-time "$PCT_MIRROR_FETCH_TIMEOUT" \
     --output "$body_file" \
     --write-out '%{http_code}' \
-    "$manifest_url")" || rc=$?
+    -- "$manifest_url")" || rc=$?
+  manifest_json="$(cat "$body_file" 2>/dev/null || true)"
+  rm -f "$body_file"
+
   if [ "$rc" -ne 0 ]; then
-    rm -f "$body_file"
     pct_warn "could not reach timekpr mirror at ${manifest_url} (curl exit ${rc}); falling back to distro/PPA"
     return 0
   fi
-  manifest_json="$(cat "$body_file")"
-  rm -f "$body_file"
 
   case "$http" in
   200)
-    pct_baseline_parse_mirror_manifest "$manifest_json" || return 1
-    PCT_TIMEKPR_MIRROR_ACTIVE=1
-    PCT_TIMEKPR_MIRROR_ACTIVE_URL="$mirror_url"
-    pct_ok "Timekpr-nExT mirror active at ${mirror_url} (${PCT_TIMEKPR_MIRROR_PKG} ${PCT_TIMEKPR_MIRROR_VER}); skipping Launchpad PPA"
+    if ! pct_baseline_parse_mirror_manifest "$manifest_json"; then
+      if [ "$explicit" -eq 0 ]; then
+        pct_warn "invalid timekpr mirror manifest at ${manifest_url}; falling back to distro/PPA"
+        return 0
+      fi
+      return 1
+    fi
+    pct_mirror_activate "$mirror_url"
     ;;
   404 | 503)
     pct_log "no cached timekpr mirror at ${manifest_url} (HTTP ${http}); falling back to distro/PPA"
@@ -501,28 +512,52 @@ pct_mirror_mark_installed() {
   PCT_TIMEKPR_MIRROR_INSTALLED_VER="$2"
 }
 
+pct_mirror_install_staged() {
+  local tmp_dir="$1" deb_url="$2" pkg="$3" ver="$4" filename="$5" sha256="$6"
+  local deb_path="${tmp_dir}/${filename}"
+
+  pct_log "Downloading ${pkg} ${ver} from ${deb_url}"
+  pct_retry "$PCT_CURL" --fail --silent --show-error \
+    --max-time "$PCT_MIRROR_FETCH_TIMEOUT" \
+    --output "$deb_path" \
+    -- "$deb_url" || {
+    pct_err "failed to download ${deb_url}"
+    return 1
+  }
+  if [ ! -s "$deb_path" ]; then
+    pct_err "downloaded mirror package ${deb_path} is empty"
+    return 1
+  fi
+  if [ -n "$sha256" ]; then
+    pct_log "Verifying SHA-256 of ${filename}"
+    printf '%s  %s\n' "$sha256" "$deb_path" | sha256sum --check --status || {
+      pct_err "SHA-256 verification failed for ${filename}"
+      return 1
+    }
+  else
+    [[ "$deb_url" == http://* ]] && pct_warn "installing ${filename} over plain HTTP without sha256 verification"
+    if [ "$(head -c 7 "$deb_path" 2>/dev/null || true)" != '!<arch>' ] ||
+      { command -v "$PCT_DPKG_DEB" >/dev/null 2>&1 && ! "$PCT_DPKG_DEB" --info "$deb_path" >/dev/null 2>&1; }; then
+      pct_err "downloaded mirror file ${filename} is not a valid Debian package"
+      return 1
+    fi
+  fi
+
+  pct_log "Installing ${pkg} ${ver} from local mirror package"
+  pct_retry env DEBIAN_FRONTEND=noninteractive "$PCT_APT_GET" install -y --no-install-recommends "$deb_path"
+}
+
 # Download a mirror .deb into a private root-owned mktemp dir, verify sha256
-# when supplied, and install via apt-get so distro dependencies resolve.
+# (or .deb structure when sha256 is absent per #438), and install via apt-get.
 pct_baseline_install_timekpr_deb() {
   local mirror_url="$1" pkg="$2" ver="$3" filename="$4" sha256="${5:-}"
   pct_mirror_valid_url "$mirror_url" || {
     pct_err "invalid timekpr mirror URL '${mirror_url}'"
     return 1
   }
-  pct_mirror_valid_package "$pkg" || {
-    pct_err "invalid timekpr mirror package '${pkg}'"
-    return 1
-  }
-  pct_mirror_valid_version "$ver" || {
-    pct_err "invalid timekpr mirror version '${ver}'"
-    return 1
-  }
-  pct_mirror_valid_deb_filename "$filename" "$pkg" || {
-    pct_err "unsafe timekpr mirror filename '${filename}'"
-    return 1
-  }
-  if [ -n "$sha256" ] && ! pct_mirror_valid_sha256 "$sha256"; then
-    pct_err "invalid timekpr mirror sha256"
+  pct_mirror_validate_fields "$pkg" "$ver" "$filename" "$sha256" || return 1
+  if [ -z "$sha256" ] && pct_is_true "$PCT_TIMEKPR_MIRROR_REQUIRE_SHA256"; then
+    pct_err "timekpr mirror manifest omitted required sha256"
     return 1
   fi
 
@@ -537,7 +572,7 @@ pct_baseline_install_timekpr_deb() {
     local dry_deb="/tmp/pct-timekpr-mirror.XXXXXX/${filename}"
     printf '%s %s\n' "$PCT_DRYRUN_PREFIX" "mktemp -d (private mirror staging dir)" >&2
     printf '%s %s\n' "$PCT_DRYRUN_PREFIX" \
-      "${PCT_CURL} --fail --silent --show-error --max-time ${PCT_MIRROR_FETCH_TIMEOUT} --output ${dry_deb} ${deb_url}" >&2
+      "${PCT_CURL} --fail --silent --show-error --max-time ${PCT_MIRROR_FETCH_TIMEOUT} --output ${dry_deb} -- ${deb_url}" >&2
     if [ -n "$sha256" ]; then
       printf '%s %s\n' "$PCT_DRYRUN_PREFIX" "echo ${sha256}  ${dry_deb} | sha256sum --check --status" >&2
     fi
@@ -547,41 +582,12 @@ pct_baseline_install_timekpr_deb() {
     return 0
   fi
 
-  local tmp_dir deb_path rc=0
+  local tmp_dir rc=0
   tmp_dir="$(mktemp -d)"
   chmod 0700 "$tmp_dir"
-  deb_path="${tmp_dir}/${filename}"
-
-  pct_log "Downloading ${pkg} ${ver} from ${deb_url}"
-  pct_retry "$PCT_CURL" --fail --silent --show-error \
-    --max-time "$PCT_MIRROR_FETCH_TIMEOUT" \
-    --output "$deb_path" \
-    "$deb_url" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    rm -rf "$tmp_dir"
-    pct_err "failed to download ${deb_url}"
-    return "$rc"
-  fi
-  if [ ! -s "$deb_path" ]; then
-    rm -rf "$tmp_dir"
-    pct_err "downloaded mirror package ${deb_path} is empty"
-    return 1
-  fi
-  if [ -n "$sha256" ]; then
-    pct_log "Verifying SHA-256 of ${filename}"
-    if ! printf '%s  %s\n' "$sha256" "$deb_path" | sha256sum --check --status; then
-      rm -rf "$tmp_dir"
-      pct_err "SHA-256 verification failed for ${filename}"
-      return 1
-    fi
-  fi
-
-  pct_log "Installing ${pkg} ${ver} from local mirror package"
-  pct_retry env DEBIAN_FRONTEND=noninteractive "$PCT_APT_GET" install -y --no-install-recommends "$deb_path" || rc=$?
+  pct_mirror_install_staged "$tmp_dir" "$deb_url" "$pkg" "$ver" "$filename" "$sha256" || rc=$?
   rm -rf "$tmp_dir"
-  if [ "$rc" -ne 0 ]; then
-    return "$rc"
-  fi
+  [ "$rc" -eq 0 ] || return "$rc"
 
   pct_mirror_mark_installed "$pkg" "$ver"
   pct_ok "${pkg} ${ver} installed from mirror"

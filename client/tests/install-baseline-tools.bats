@@ -610,29 +610,34 @@ EOS
 }
 
 @test "rejects unsafe mirror URLs, traversal filenames, bad packages, and bad sha256" {
-  PCT_TIMEKPR_MIRROR_URL=file:///etc/passwd plan --supervised-user alice
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"invalid timekpr mirror URL"* ]]
+  local bad_url
+  for bad_url in 'file:///etc/passwd' 'https://dash.lan/apt?x=1' 'https://user@dash.lan/apt'; do
+    PCT_TIMEKPR_MIRROR_URL="$bad_url" plan --supervised-user alice
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"invalid timekpr mirror URL"* ]]
+  done
 
-  PCT_FAKE_MIRROR_MANIFEST='{"package":"timekpr-next","version":"0.5.5","filename":"../evil.deb"}' \
-    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr plan --supervised-user alice
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"unsafe filename"* ]]
+  local pair manifest expected
+  for pair in \
+    '{"package":"timekpr-next","version":"0.5.5","filename":"../evil.deb"}|unsafe filename' \
+    '{"package":"timekpr-next","version":"0.5.5","filename":"other_0.5.5_all.deb"}|unsafe filename' \
+    '{"package":"evilpkg","version":"1.0","filename":"evilpkg_1.0_all.deb"}|invalid package' \
+    '{"package":"timekpr-next","version":"0.5.5","filename":"timekpr-next_0.5.5_all.deb","sha256":"bad"}|invalid sha256'; do
+    manifest="${pair%%|*}"
+    expected="${pair#*|}"
+    PCT_FAKE_MIRROR_MANIFEST="$manifest" PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr \
+      plan --supervised-user alice
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"$expected"* ]]
+  done
+}
 
-  PCT_FAKE_MIRROR_MANIFEST='{"package":"timekpr-next","version":"0.5.5","filename":"other_0.5.5_all.deb"}' \
-    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr plan --supervised-user alice
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"unsafe filename"* ]]
-
-  PCT_FAKE_MIRROR_MANIFEST='{"package":"evilpkg","version":"1.0","filename":"evilpkg_1.0_all.deb"}' \
-    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr plan --supervised-user alice
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"invalid package"* ]]
-
-  PCT_FAKE_MIRROR_MANIFEST='{"package":"timekpr-next","version":"0.5.5","filename":"timekpr-next_0.5.5_all.deb","sha256":"bad"}' \
-    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr plan --supervised-user alice
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"invalid sha256"* ]]
+@test "implicit probe falls back cleanly on non-JSON 200 (reverse-proxy HTML)" {
+  PCT_FAKE_MIRROR_MANIFEST='<html>login</html>' PCT_TIMEKPR_MIRROR_PROBE_URL=https://dash.lan/apt/timekpr \
+    plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"falling back to distro/PPA"* ]]
+  [[ "$output" == *"Installing timekpr-next from the distribution repositories"* ]]
 }
 
 @test "real-run mirror probes manifest, downloads to private mktemp dir, and installs .deb" {
@@ -668,17 +673,19 @@ EOS
   printf '#!/usr/bin/env bash\nexit 1\n' >"$dpkg_stub"
   chmod +x "$curl_stub" "$apt_stub" "$dpkg_stub"
 
-  # 1. #438 shipped manifest (no sha256 field) -> installs and cleans tempdir.
+  # 1. #438 shipped manifest (no sha256 field) via pct_baseline_install_packages -> skips distro timekpr-next.
   run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_APT_GET="$apt_stub" PCT_DPKG_QUERY="$dpkg_stub" \
-    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr bash -c '
+    PCT_DPKG_DEB=true PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr bash -c '
       source "$1"
       pct_baseline_probe_timekpr_mirror
       [ "$PCT_TIMEKPR_MIRROR_ACTIVE" = "1" ]
-      pct_baseline_install_timekpr_deb "$PCT_TIMEKPR_MIRROR_ACTIVE_URL" "$PCT_TIMEKPR_MIRROR_PKG" "$PCT_TIMEKPR_MIRROR_VER" "$PCT_TIMEKPR_MIRROR_FILE" "$PCT_TIMEKPR_MIRROR_SHA256"
+      pct_baseline_install_packages
     ' _ "$SCRIPT"
   [ "$status" -eq 0 ]
   grep -q 'install -y --no-install-recommends .*/timekpr-next_0.5.5_all.deb' "$apt_log"
   grep -qx 'DIR_MODE=700' "$apt_log"
+  ! grep -q 'install -y --no-install-recommends timekpr-next ' "$apt_log"
+  grep -q 'install -y --no-install-recommends e2guardian ' "$apt_log"
 
   # 2. Mismatched sha256 aborts before apt-get install.
   : >"$apt_log"
@@ -691,7 +698,19 @@ EOS
   [[ "$output" == *"SHA-256 verification failed"* ]]
   [ ! -s "$apt_log" ]
 
-  # 3. Matching sha256 succeeds.
+  # 3. Corrupt / non-deb payload without sha256 aborts before apt-get install.
+  printf '<html>error</html>' >"$payload"
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_APT_GET="$apt_stub" PCT_DPKG_QUERY="$dpkg_stub" \
+    PCT_DPKG_DEB=true bash -c '
+      source "$1"
+      pct_baseline_install_timekpr_deb https://dash.lan/apt/timekpr timekpr-next 0.5.5 timekpr-next_0.5.5_all.deb
+    ' _ "$SCRIPT"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not a valid Debian package"* ]]
+  [ ! -s "$apt_log" ]
+
+  # 4. Matching sha256 succeeds.
+  printf '!<arch>\nfake-deb-bytes' >"$payload"
   run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_APT_GET="$apt_stub" PCT_DPKG_QUERY="$dpkg_stub" bash -c '
     source "$1"
     pct_baseline_install_timekpr_deb https://dash.lan/apt/timekpr timekpr-next 0.5.5 timekpr-next_0.5.5_all.deb "$2"

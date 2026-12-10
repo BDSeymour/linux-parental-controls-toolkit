@@ -646,11 +646,14 @@ pct_orch_verify_connection() {
 # Handle the server's timekprMirror enrolment advertisement (#394): if managed
 # mode advertises a cached .deb that baseline did not already install (e.g. a
 # custom aptPath or a first refresh finishing right before enrol), fetch and
-# install it from <server-url><aptPath>/<debFilename>.
+# install it from <server-url><aptPath>/<debFilename>. Note: in that post-enrol
+# fallback case, enrol already reported the baseline-installed timekpr version.
 pct_orch_handle_mirror_advertisement() {
   local server="$1" response="$2"
   [[ "$response" == *'"timekprMirror"'* ]] || return 0
+  # Bound to the flat timekprMirror {...} object so outer fields cannot match.
   local mirror_json="${response#*\"timekprMirror\"}"
+  mirror_json="${mirror_json%%\}*}"
   local mode
   mode="$(printf '%s' "$mirror_json" | pct_json_string mode)"
   case "$mode" in
@@ -660,27 +663,36 @@ pct_orch_handle_mirror_advertisement() {
     mirror_pkg="$(printf '%s' "$mirror_json" | pct_json_string package)"
     mirror_ver="$(printf '%s' "$mirror_json" | pct_json_string version)"
     deb_file="$(printf '%s' "$mirror_json" | pct_json_string debFilename)"
-    if [ -z "$deb_file" ] || [ -z "$apt_path" ]; then
+    if [ -z "$deb_file" ] || [ -z "$apt_path" ] || [ -z "$mirror_ver" ] || [ -z "$mirror_pkg" ]; then
       pct_log "dashboard timekpr mirror has no cached package yet; using distro/PPA baseline"
       return 0
     fi
-    if [[ ! "$apt_path" =~ $path_re ]] || [[ "$apt_path" == *".."* ]]; then
+    if [[ ! "$apt_path" =~ $path_re ]] || [[ "$apt_path" == *".."* ]] || [[ "$apt_path" == *"//"* ]] ||
+      [[ "$apt_path" == */ ]] || [[ "/${apt_path}/" == *"/./"* ]]; then
       pct_err "dashboard advertised unsafe timekpr mirror aptPath '${apt_path}'"
       return 1
     fi
-    case "${PCT_TIMEKPR_MIRROR_URL:-}" in
-    none | disabled | 0 | false | no) return 0 ;;
-    esac
+    pct_mirror_is_opted_out "${PCT_TIMEKPR_MIRROR_URL:-}" && return 0
     if [ "${PCT_TIMEKPR_MIRROR_INSTALLED_PKG:-}" = "$mirror_pkg" ] &&
       [ "${PCT_TIMEKPR_MIRROR_INSTALLED_VER:-}" = "$mirror_ver" ]; then
       return 0
     fi
-    pct_baseline_install_timekpr_deb "${server%/}${apt_path}" "$mirror_pkg" "$mirror_ver" "$deb_file" ""
+    local mirror_base="${server%/}${apt_path}" sha256=""
+    if ! pct_is_dry_run || [ -n "${PCT_FAKE_MIRROR_MANIFEST:-}" ]; then
+      local saved_url="${PCT_TIMEKPR_MIRROR_URL:-}" saved_probe="${PCT_TIMEKPR_MIRROR_PROBE_URL:-}"
+      PCT_TIMEKPR_MIRROR_URL=""
+      PCT_TIMEKPR_MIRROR_PROBE_URL="$mirror_base"
+      pct_baseline_probe_timekpr_mirror || true
+      PCT_TIMEKPR_MIRROR_URL="$saved_url"
+      PCT_TIMEKPR_MIRROR_PROBE_URL="$saved_probe"
+      [ "${PCT_TIMEKPR_MIRROR_ACTIVE:-0}" = "1" ] && sha256="${PCT_TIMEKPR_MIRROR_SHA256:-}"
+    fi
+    pct_baseline_install_timekpr_deb "$mirror_base" "$mirror_pkg" "$mirror_ver" "$deb_file" "$sha256"
     ;;
   external)
     local ext_url
     ext_url="$(printf '%s' "$mirror_json" | pct_json_string url)"
-    pct_log "dashboard advertised external timekpr mirror: ${ext_url}"
+    pct_warn "dashboard advertised external timekpr mirror (${ext_url}); external apt-repo wiring is deferred to Phase 14 — using distro/PPA unless --timekpr-mirror-url serves the MVP manifest"
     ;;
   esac
 }
@@ -750,7 +762,11 @@ pct_install_client() {
   # mirror endpoint so fresh installs fetch timekpr-next over the LAN without
   # hitting Launchpad.
   if [ -z "${PCT_TIMEKPR_MIRROR_URL:-}" ] && [ -n "$server_url" ]; then
+    # shellcheck disable=SC2034  # Read by install-baseline-tools.sh.
     PCT_TIMEKPR_MIRROR_PROBE_URL="${server_url%/}/apt/timekpr"
+  else
+    # shellcheck disable=SC2034
+    PCT_TIMEKPR_MIRROR_PROBE_URL=""
   fi
   pct_step "Install + baseline-configure the upstream tools"
   pct_install_baseline_tools "${users[@]}"

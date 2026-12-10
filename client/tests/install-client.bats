@@ -679,14 +679,25 @@ EOS
   [[ "$output" == *"apt-get install -y --no-install-recommends"*"/timekpr-next_0.5.5_all.deb"* ]]
 }
 
-@test "orchestrator rejects unsafe aptPath and logs external mirror advertisement" {
+@test "orchestrator rejects unsafe aptPath and handles external/disabled/bounded mirror JSON" {
   export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"B","sshPublicKey":null,"supervisedUsers":[],"timekprMirror":{"mode":"managed","aptPath":"/../etc","package":"timekpr-next","version":"0.5.5","debFilename":"timekpr-next_0.5.5_all.deb"}}'
   ok_args
   [ "$status" -ne 0 ]
   [[ "$output" == *"unsafe timekpr mirror aptPath"* ]]
 
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"B","sshPublicKey":null,"supervisedUsers":[],"timekprMirror":{"mode":"managed","aptPath":"/apt/timekpr","package":"timekpr-next","version":null,"debFilename":"timekpr-next_0.5.5_all.deb"}}'
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no cached package yet"* ]]
+
+  # Outer/later fields after timekprMirror's closing brace must not match.
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"B","sshPublicKey":null,"timekprMirror":{"mode":"disabled"},"extra":{"mode":"managed","aptPath":"/evil","package":"timekpr-next","version":"0.5.5","debFilename":"timekpr-next_0.5.5_all.deb"}}'
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"/evil/"* ]]
+
   export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"pct-agent","bearerToken":"B","sshPublicKey":null,"supervisedUsers":[],"timekprMirror":{"mode":"external","url":"https://apt.lan/timekpr"}}'
   ok_args
   [ "$status" -eq 0 ]
-  [[ "$output" == *"advertised external timekpr mirror: https://apt.lan/timekpr"* ]]
+  [[ "$output" == *"advertised external timekpr mirror (https://apt.lan/timekpr)"* ]]
 }
