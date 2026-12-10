@@ -9,8 +9,8 @@
 
   let { children } = $props();
 
-  // Live connectivity, surfaced as a small banner so the shell is honest when
-  // it is showing cached data offline. Defaults to `true` for the prerendered
+  // Live connectivity, surfaced as a small banner when the app cannot reach
+  // the server to refresh status. Defaults to `true` for the prerendered
   // HTML; corrected on mount.
   let online = $state(true);
 
@@ -69,7 +69,7 @@
       My Time
     </span>
     {#if !online}
-      <span class="offline" role="status">Offline · showing saved data</span>
+      <span class="offline" role="status">Offline · unable to refresh status</span>
     {/if}
   </header>
 

@@ -16,6 +16,12 @@
   import { ApiError } from "$lib/api/client.js";
   import type { UserResponse } from "$lib/api/contract.js";
   import { createUser, deleteUser, updateUser } from "$lib/api/users.js";
+  import {
+    USER_PIN_PATTERN,
+    clearUserPin,
+    getUserPinStatus,
+    setUserPin,
+  } from "$lib/api/user-pins.js";
   import { usersResource } from "$lib/data/resources.svelte.js";
   import UserGroupsView from "./UserGroupsView.svelte";
 
@@ -37,7 +43,50 @@
   let editTz = $state("");
   let saving = $state(false);
 
+  // Per-user /app PIN status & inline editor (#112).
+  type PinState =
+    | { status: "loading" }
+    | { status: "ready"; pinSet: boolean }
+    | { status: "error" };
+  let pinStates = $state<Record<number, PinState>>({});
+  const fetchedPinIds = new Set<number>();
+  let pinEditingId = $state<number | null>(null);
+  let pinDraft = $state("");
+  let pinValidationError = $state<string | null>(null);
+  let pinPendingId = $state<number | null>(null);
+
   onMount(() => usersResource.load());
+
+  $effect(() => {
+    const users = usersResource.items;
+    const currentIds = new Set(users.map((u) => u.id));
+    for (const id of fetchedPinIds) {
+      if (!currentIds.has(id)) {
+        fetchedPinIds.delete(id);
+        delete pinStates[id];
+      }
+    }
+    for (const user of users) {
+      if (!fetchedPinIds.has(user.id)) {
+        fetchedPinIds.add(user.id);
+        void loadPinStatus(user.id);
+      }
+    }
+  });
+
+  async function loadPinStatus(userId: number): Promise<void> {
+    pinStates[userId] = { status: "loading" };
+    try {
+      const res = await getUserPinStatus(userId);
+      if (fetchedPinIds.has(userId)) {
+        pinStates[userId] = { status: "ready", pinSet: res.pinSet };
+      }
+    } catch {
+      if (fetchedPinIds.has(userId)) {
+        pinStates[userId] = { status: "error" };
+      }
+    }
+  }
 
   async function handleCreate(event: SubmitEvent): Promise<void> {
     event.preventDefault();
@@ -92,9 +141,62 @@
     error = null;
     try {
       await deleteUser(user.id);
+      if (pinEditingId === user.id) {
+        cancelPinEdit();
+      }
       usersResource.set(usersResource.items.filter((u) => u.id !== user.id));
     } catch (err) {
       error = messageOf(err);
+    }
+  }
+
+  function startPinEdit(userId: number): void {
+    pinEditingId = userId;
+    pinDraft = "";
+    pinValidationError = null;
+    error = null;
+  }
+
+  function cancelPinEdit(): void {
+    pinEditingId = null;
+    pinDraft = "";
+    pinValidationError = null;
+  }
+
+  async function handleSavePin(event: SubmitEvent, userId: number): Promise<void> {
+    event.preventDefault();
+    if (!USER_PIN_PATTERN.test(pinDraft)) {
+      pinValidationError = "PIN must be 4 to 10 digits.";
+      return;
+    }
+    pinValidationError = null;
+    pinPendingId = userId;
+    error = null;
+    try {
+      const res = await setUserPin(userId, { pin: pinDraft });
+      pinStates[userId] = { status: "ready", pinSet: res.pinSet };
+      pinEditingId = null;
+      pinDraft = "";
+    } catch (err) {
+      error = messageOf(err);
+    } finally {
+      pinPendingId = null;
+    }
+  }
+
+  async function handleClearPin(userId: number): Promise<void> {
+    pinPendingId = userId;
+    error = null;
+    try {
+      const res = await clearUserPin(userId);
+      pinStates[userId] = { status: "ready", pinSet: res.pinSet };
+      if (pinEditingId === userId) {
+        cancelPinEdit();
+      }
+    } catch (err) {
+      error = messageOf(err);
+    } finally {
+      pinPendingId = null;
     }
   }
 
@@ -152,15 +254,19 @@
     <table>
       <thead>
         <tr>
+          <th title="User number used to sign in at /app">User #</th>
           <th>Display name</th>
           <th>Timezone</th>
+          <th>PIN</th>
           <th>Created</th>
           <th class="actions-col">Actions</th>
         </tr>
       </thead>
       <tbody>
         {#each usersResource.items as user (user.id)}
+          {@const pinState = pinStates[user.id]}
           <tr>
+            <td class="muted num">{user.id}</td>
             {#if editingId === user.id}
               <td><input bind:value={editName} aria-label="Edit display name" /></td>
               <td>
@@ -170,7 +276,80 @@
                   aria-label="Edit timezone"
                 />
               </td>
-              <td class="muted">{formatDate(user.createdAt)}</td>
+            {:else}
+              <td>{user.displayName}</td>
+              <td class="muted">{user.tz ?? "—"}</td>
+            {/if}
+            <td class="pin-cell">
+              {#if pinEditingId === user.id}
+                <form class="pin-form" onsubmit={(e) => handleSavePin(e, user.id)}>
+                  <input
+                    type="password"
+                    inputmode="numeric"
+                    pattern={"\\d{4,10}"}
+                    minlength="4"
+                    maxlength="10"
+                    placeholder="4–10 digits"
+                    bind:value={pinDraft}
+                    disabled={pinPendingId === user.id}
+                    aria-label="PIN for {user.displayName}"
+                    autocomplete="new-password"
+                  />
+                  <button type="submit" disabled={pinPendingId === user.id}>
+                    {pinPendingId === user.id ? "Saving…" : "Save PIN"}
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost"
+                    onclick={cancelPinEdit}
+                    disabled={pinPendingId === user.id}
+                  >
+                    Cancel
+                  </button>
+                </form>
+                {#if pinValidationError}
+                  <p class="pin-error" role="alert">{pinValidationError}</p>
+                {/if}
+              {:else}
+                <div class="pin-row">
+                  {#if !pinState || pinState.status === "loading"}
+                    <span class="muted">Checking…</span>
+                  {:else if pinState.status === "error"}
+                    <span class="muted">Unavailable</span>
+                  {:else if pinState.pinSet}
+                    <span class="pin-badge set">Set</span>
+                    <button
+                      type="button"
+                      class="ghost"
+                      onclick={() => startPinEdit(user.id)}
+                      disabled={pinPendingId === user.id}
+                    >
+                      Change PIN
+                    </button>
+                    <button
+                      type="button"
+                      class="ghost"
+                      onclick={() => handleClearPin(user.id)}
+                      disabled={pinPendingId === user.id}
+                    >
+                      {pinPendingId === user.id ? "Clearing…" : "Clear PIN"}
+                    </button>
+                  {:else}
+                    <span class="pin-badge">Not set</span>
+                    <button
+                      type="button"
+                      class="ghost"
+                      onclick={() => startPinEdit(user.id)}
+                      disabled={pinPendingId === user.id}
+                    >
+                      Set PIN
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+            </td>
+            <td class="muted">{formatDate(user.createdAt)}</td>
+            {#if editingId === user.id}
               <td class="actions">
                 <button onclick={() => saveEdit(user.id)} disabled={saving || editName.trim() === ""}>
                   {saving ? "Saving…" : "Save"}
@@ -178,9 +357,6 @@
                 <button class="ghost" onclick={cancelEdit} disabled={saving}>Cancel</button>
               </td>
             {:else}
-              <td>{user.displayName}</td>
-              <td class="muted">{user.tz ?? "—"}</td>
-              <td class="muted">{formatDate(user.createdAt)}</td>
               <td class="actions">
                 <button class="ghost" onclick={() => startEdit(user)}>Edit</button>
                 <button class="danger" onclick={() => handleDelete(user)}>Delete</button>
@@ -280,6 +456,33 @@
   }
   .muted {
     color: #6b7280;
+  }
+  .num {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .pin-row,
+  .pin-form {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+  .pin-form input {
+    width: 8rem;
+  }
+  .pin-badge {
+    font-size: 0.8rem;
+    color: #6b7280;
+  }
+  .pin-badge.set {
+    color: #047857;
+    font-weight: 600;
+  }
+  .pin-error {
+    margin: 0.25rem 0 0;
+    color: #b91c1c;
+    font-size: 0.8rem;
   }
   .error {
     margin: 0 0 1rem;
