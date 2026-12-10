@@ -72,8 +72,8 @@ export interface PolicyUnmanageContext {
   readonly client: ClientRow;
   /** The OS account to lift limits from (captured before the link cascaded away). */
   readonly username: string;
-  /** The affected supervised user's id (audit attribution). */
-  readonly userId: number;
+  /** The affected supervised user's id, or `null` when the user row was deleted (audit attribution). */
+  readonly userId: number | null;
   /** The mutation reason that triggered the push (audit attribution). */
   readonly reason: string;
 }

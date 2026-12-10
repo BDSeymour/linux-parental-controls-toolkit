@@ -12,7 +12,7 @@
  * any non-zero exit to `failed`, but `pkill` exits `1` when *no process matched*
  * — the normal, expected outcome when the app already closed during grace. So
  * the fallback runs over the raw facade `exec` and records its own audit entry,
- * treating exit `0` and `1` alike as `ok`.
+ * treating exit `0` and stderr-free exit `1` alike as `ok`.
  *
  * License boundary: none touched — Drizzle reads + the SSH subprocess facade
  * (`pkill` is exec-over-SSH, the same boundary as `timekpra`); no GPL code is
@@ -114,19 +114,18 @@ function fromThrown(err: unknown): PkillOutcome {
 }
 
 /**
- * Classify a resolved `pkill` result. Exit `0` (signalled a match) and `1` (no
- * match — nothing left to close) are both success; `2`/`3` are usage/fatal
- * errors and recorded as failures.
+ * Classify a resolved `pkill` result. Exit `0` (signalled a match) and `1`
+ * with empty stderr (no match — nothing left to close) are both success; exit
+ * `1` with stderr (e.g. `Operation not permitted`) or `2`/`3` are failures.
  */
 function fromResult(result: ExecResult): PkillOutcome {
-  const ok = result.code === 0 || result.code === 1;
+  const stderr = result.stderr.trim();
+  const ok = result.code === 0 || (result.code === 1 && stderr === "");
   return {
     outcome: ok ? "ok" : "failed",
     exitCode: result.code,
     signal: result.signal,
-    errorMessage: ok
-      ? null
-      : truncate(`pkill exited ${result.code ?? "by signal"}: ${result.stderr.trim()}`),
+    errorMessage: ok ? null : truncate(`pkill exited ${result.code ?? "by signal"}: ${stderr}`),
   };
 }
 
