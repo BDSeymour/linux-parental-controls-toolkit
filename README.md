@@ -12,7 +12,7 @@ e2guardian, AdGuard Home).
 > app, settings loader, Docker image, and CI. Most features in
 > [`docs/roadmap.md`](docs/roadmap.md) are not built yet. See the roadmap for
 > the work breakdown and the
-> [roadmap project](https://github.com/users/BenSeymourODB/projects/2) for
+> [roadmap project](https://github.com/users/BDSeymour/projects/2) for
 > issue-level tracking.
 
 ## Quick start (local development)
@@ -104,7 +104,7 @@ so we don't paint ourselves into a corner:
   first-class so the PWA can land later without refactoring the
   internals. See `docs/roadmap.md` Phase 9.
 - **API compatibility with
-  [next-digital-wall-calendar](https://github.com/BenSeymourODB/next-digital-wall-calendar).**
+  [next-digital-wall-calendar](https://github.com/BDSeymour/next-digital-wall-calendar).**
   A family calendar and chore-tracking app that should be able to grant
   screen-time rewards when chores or calendar events are completed
   ("Alice cleaned her room → +30 min of overall time today",

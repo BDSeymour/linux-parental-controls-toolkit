@@ -4,7 +4,7 @@ The default deployment (`docs/server-deployment.md`) runs the dashboard as
 a plain-HTTP container on `0.0.0.0:8000`, which is fine on a trusted LAN.
 The moment you want to reach it from outside that LAN — a parent checking
 limits from their phone on mobile data, or the
-[next-digital-wall-calendar](https://github.com/BenSeymourODB/next-digital-wall-calendar)
+[next-digital-wall-calendar](https://github.com/BDSeymour/next-digital-wall-calendar)
 integrator POSTing grants from elsewhere — you should put it behind a
 reverse proxy that terminates TLS and (optionally) adds another
 authentication layer.
@@ -48,8 +48,8 @@ internally:
 | `/healthz` | Liveness probe (`{"status":"ok"}`) | Handy as the proxy's upstream health check. |
 | `/api/*` | The JSON API — the single contract for both frontends **and** external integrators | Plain HTTP; standard request buffering is fine. |
 | `/api/events/stream` | The server→client **WebSocket** event stream (bearer-token auth, long-lived) | **Needs WebSocket upgrade + a long read timeout** — see below. |
-| `/admin` | SvelteKit admin surface (served as static `admin.html` + hashed `_app/*` assets) | Canonical URL is slash-free; `/admin/` 308-redirects to `/admin`. |
-| `/app` | Mobile-first PWA surface (`app.html` + assets) | Same slash handling as `/admin`. |
+| `/admin` | SvelteKit admin surface (served as static `admin.html` + root-absolute `/_app/*` assets) | SPA fallback: `/admin`, `/admin/`, and deeper `/admin/*` routes all serve `admin.html` directly (no redirect). |
+| `/app` | Mobile-first PWA surface (`app.html` + assets) | Same SPA fallback as `/admin` (`/app`, `/app/`, and `/app/*` serve `app.html`). |
 
 You do not need per-path proxy rules — a single catch-all upstream to
 `dashboard:8000` is enough. The only path that needs *special* handling is
@@ -128,14 +128,7 @@ a public port.
 
 All three assume the dashboard container is reachable to the proxy as
 `dashboard:8000` (same Docker network) and that you own a DNS name
-(`parentalcontrols.example.com`) pointing at the proxy. Set the
-dashboard's `PCT_BASE_URL` to the **public HTTPS URL** so any
-absolute-URL generation matches what browsers actually requested:
-
-```yaml
-environment:
-  - PCT_BASE_URL=https://parentalcontrols.example.com
-```
+(`parentalcontrols.example.com`) pointing at the proxy.
 
 ### Caddy
 
@@ -170,7 +163,7 @@ services:
       - dashboard
 
   dashboard:
-    image: ghcr.io/benseymourodb/linux-parental-controls-toolkit:latest
+    image: ghcr.io/bdseymour/linux-parental-controls-toolkit:latest
     restart: unless-stopped
     # No published ports: only Caddy reaches it, over the compose network.
     expose:
@@ -178,19 +171,14 @@ services:
     volumes:
       - pct_data:/data
     environment:
-      - PCT_BASE_URL=https://parentalcontrols.example.com
-      - PCT_SECRET_KEY_FILE=/run/secrets/pct_secret_key
-      # ...the rest of your dashboard env (AdGuard mode, timezone, etc.)
-    secrets:
-      - pct_secret_key
+      # Required env var to sign session cookies (*_FILE not supported here).
+      - PCT_SECRET_KEY=${PCT_SECRET_KEY:?set a long random signing key}
+      # ...the rest of your dashboard env (PCT_TRUST_PROXY, AdGuard mode, timezone, etc.)
 
 volumes:
   pct_data:
   caddy_data:
   caddy_config:
-secrets:
-  pct_secret_key:
-    file: ./secrets/pct_secret_key
 ```
 
 ### nginx
@@ -293,14 +281,15 @@ services:
       - traefik_letsencrypt:/letsencrypt
 
   dashboard:
-    image: ghcr.io/benseymourodb/linux-parental-controls-toolkit:latest
+    image: ghcr.io/bdseymour/linux-parental-controls-toolkit:latest
     restart: unless-stopped
     expose:
       - "8000"
     volumes:
       - pct_data:/data
     environment:
-      - PCT_BASE_URL=https://parentalcontrols.example.com
+      - PCT_SECRET_KEY=${PCT_SECRET_KEY:?set a long random signing key}
+      # ...the rest of your dashboard env (PCT_TRUST_PROXY, AdGuard mode, timezone, etc.)
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.pct.rule=Host(`parentalcontrols.example.com`)"
@@ -347,12 +336,14 @@ a proxy:
 
 ### Client IP and the failed-attempt limiter
 
-The dashboard applies a per-IP failed-attempt limiter to its two
-unauthenticated surfaces — the admin login and the token-authenticated
-`POST /api/clients/enrol` exchange — as cheap defence-in-depth
-(`docs/server-deployment.md`; issues #154). That limiter keys on the
-TCP peer address (Fastify's `request.ip`), and by default the dashboard
-does **not** trust `X-Forwarded-*` headers.
+The dashboard applies a per-IP failed-attempt limiter to its
+unauthenticated surfaces — the admin login (`POST /api/auth/login`),
+the child PIN login (`POST /api/app/session`, keyed per `(user, IP)`),
+and the token-authenticated `POST /api/clients/enrol` exchange — as
+cheap defence-in-depth (`docs/server-deployment.md`; issues #154, #112).
+Those limiters derive the client address from the TCP peer address
+(Fastify's `request.ip`), and by default the dashboard does **not**
+trust `X-Forwarded-*` headers.
 
 Behind a reverse proxy, every request arrives from the **proxy's**
 address, so unless the dashboard is told to trust the proxy the per-IP
