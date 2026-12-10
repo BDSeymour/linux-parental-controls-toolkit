@@ -165,6 +165,25 @@ jobs:
           # private key via SSH_TARGET_KEY_FILE.
           ssh-keygen -t ed25519 -N '' -C pct-int-test -f "$RUNNER_TEMP/pct_int_key"
           echo "SSH_TARGET_KEY_FILE=$RUNNER_TEMP/pct_int_key" >> "$GITHUB_ENV"
+          # Pull with retries to ride out transient lscr.io anonymous rate limits
+          # (toomanyrequests) on shared GitHub Actions runners.
+          IMAGE="lscr.io/linuxserver/openssh-server:latest"
+          pulled=0
+          for attempt in 1 2 3; do
+            if docker pull "$IMAGE"; then
+              pulled=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              backoff=$((attempt * 15))
+              echo "docker pull $IMAGE failed (attempt $attempt/3); retrying in ${backoff}s..." >&2
+              sleep "$backoff"
+            fi
+          done
+          if [ "$pulled" -ne 1 ]; then
+            echo "ERROR: failed to pull $IMAGE after 3 attempts" >&2
+            exit 1
+          fi
           # linuxserver/openssh-server runs sshd as an unprivileged user, so it
           # listens on container port 2222 (not 22) — map host 2222 -> 2222.
           docker run -d --name ssh-target \
@@ -173,7 +192,7 @@ jobs:
             -e PUID=1000 -e PGID=1000 \
             -e USER_NAME=pctagent \
             -e PUBLIC_KEY="$(cat "$RUNNER_TEMP/pct_int_key.pub")" \
-            lscr.io/linuxserver/openssh-server:latest
+            "$IMAGE"
           # Wait for the s6 init to finish (the user + authorized_keys are set up
           # during it), then for the SSH port to accept connections.
           for i in $(seq 1 60); do

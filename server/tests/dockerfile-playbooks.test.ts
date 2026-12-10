@@ -23,10 +23,23 @@
  * The image-level "playbooks present" assertion runs per-PR in the CI
  * `docker-build` job (`docker run … test -f …/playbooks/activitywatch.yml`).
  */
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
+import { z } from "zod";
 
 import { loadSettings } from "../src/config.js";
 
@@ -111,5 +124,162 @@ describe("Phase-6 playbooks packaged into the image (#260)", () => {
         /context:\s*\.?\/?server\b/,
       );
     }
+  });
+});
+
+const workflowStepSchema = z.object({
+  name: z.string().optional(),
+  uses: z.string().optional(),
+  run: z.string().optional(),
+  with: z.record(z.string(), z.unknown()).optional(),
+});
+const workflowJobSchema = z.object({
+  "timeout-minutes": z.number().optional(),
+  steps: z.array(workflowStepSchema),
+});
+const workflowFileSchema = z.object({
+  jobs: z.record(z.string(), workflowJobSchema),
+});
+
+describe("license-guard.yml — GPL binary scan safety", () => {
+  const workflowText = readFileSync(repoRoot(".github/workflows/license-guard.yml"), "utf8");
+  const workflow = workflowFileSchema.parse(parse(workflowText));
+
+  it("caps job duration with timeout-minutes", () => {
+    const job = workflow.jobs["check-gpl-binaries"];
+    expect(job, "license-guard.yml is missing check-gpl-binaries job").toBeDefined();
+    expect(job?.["timeout-minutes"]).toBeGreaterThan(0);
+    expect(job?.["timeout-minutes"]).toBeLessThanOrEqual(30);
+  });
+
+  it("overrides docker ENTRYPOINT with a timeout guard and scans /app and /usr/local/bin", () => {
+    const job = workflow.jobs["check-gpl-binaries"];
+    const scanStep = job?.steps.find((s) => s.name === "Scan for GPL binaries");
+    expect(scanStep, "Scan for GPL binaries step missing").toBeDefined();
+    const run = scanStep?.run ?? "";
+
+    // docker-entrypoint.sh ignores CMD args and runs node dist/main.js forever,
+    // so the scan MUST override --entrypoint and bound execution with timeout.
+    expect(run).toMatch(/timeout\s+\d+\s+docker run\s+--rm\s+--entrypoint\s+\S+/);
+    expect(run).toContain("/app");
+    expect(run).toContain("/usr/local/bin");
+    expect(run).toMatch(/-type f\s+(-perm \/111|-executable)/);
+    // Do not mask a timed-out or broken docker run as a passing scan.
+    expect(run).not.toContain("|| true");
+  });
+
+  it("ignores non-executable /app JS and YAML assets while catching GPL executables", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "pct-license-guard-"));
+    try {
+      const create = (rel: string, mode: number): void => {
+        const full = join(scratch, rel);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, "#!/bin/sh\n");
+        chmodSync(full, mode);
+      };
+
+      // Non-executable dashboard assets copied into /app that share GPL tool prefixes.
+      create("app/dist/setup/ansible-venv.js", 0o644);
+      create("app/dist/transport/ansible/e2guardian.js", 0o644);
+      create("app/dist/transport/timekpr-mirror/index.js", 0o644);
+      create("app/ansible/playbooks/e2guardian-filtering.yml", 0o644);
+      create("app/ansible/playbooks/activitywatch.yml", 0o644);
+
+      const cleanOut = execFileSync(
+        "find",
+        [
+          scratch,
+          "-type",
+          "f",
+          "-perm",
+          "/111",
+          "(",
+          "-name",
+          "ansible",
+          "-o",
+          "-name",
+          "ansible-*",
+          "-o",
+          "-name",
+          "ansible_*",
+          "-o",
+          "-name",
+          "timekpr*",
+          "-o",
+          "-name",
+          "e2guardian*",
+          "-o",
+          "-iname",
+          "adguardhome",
+          ")",
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      expect(cleanOut).toBe("");
+
+      // Executable GPL binaries anywhere under the scanned roots must be caught.
+      create("app/bin/ansible-playbook", 0o755);
+      create("usr/local/bin/timekpra", 0o755);
+      create("usr/sbin/e2guardian", 0o755);
+      create("app/AdGuardHome", 0o755);
+
+      const dirtyOut = execFileSync(
+        "find",
+        [
+          scratch,
+          "-type",
+          "f",
+          "-perm",
+          "/111",
+          "(",
+          "-name",
+          "ansible",
+          "-o",
+          "-name",
+          "ansible-*",
+          "-o",
+          "-name",
+          "ansible_*",
+          "-o",
+          "-name",
+          "timekpr*",
+          "-o",
+          "-name",
+          "e2guardian*",
+          "-o",
+          "-iname",
+          "adguardhome",
+          ")",
+        ],
+        { encoding: "utf8" },
+      )
+        .trim()
+        .split("\n")
+        .map((line) => line.slice(scratch.length + 1))
+        .sort();
+
+      expect(dirtyOut).toEqual([
+        "app/AdGuardHome",
+        "app/bin/ansible-playbook",
+        "usr/local/bin/timekpra",
+        "usr/sbin/e2guardian",
+      ]);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("release.yml — dynamic GHCR image target", () => {
+  const workflowText = readFileSync(repoRoot(".github/workflows/release.yml"), "utf8");
+  const workflow = workflowFileSchema.parse(parse(workflowText));
+
+  it("derives the GHCR image dynamically from github.repository with no hardcoded owner", () => {
+    expect(workflowText.toLowerCase()).not.toContain("benseymourodb");
+    const metaStep = workflow.jobs.release?.steps.find((s) =>
+      (s.uses ?? "").startsWith("docker/metadata-action@"),
+    );
+    expect(metaStep, "release.yml is missing docker/metadata-action step").toBeDefined();
+    expect(metaStep?.with?.images).toBe("ghcr.io/${{ github.repository }}");
   });
 });

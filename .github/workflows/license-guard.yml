@@ -25,6 +25,7 @@ jobs:
   check-gpl-binaries:
     name: No GPL binaries in Docker image
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -56,23 +57,36 @@ jobs:
 
           echo "Scanning image for GPL binaries that must not be bundled..."
 
-          FOUND=$(docker run --rm pct-dashboard:license-check \
-            find /usr /bin /sbin /opt \
+          # Override the ENTRYPOINT: docker-entrypoint.sh ignores CMD args and
+          # boots the dashboard server (which never exits), so running `find`
+          # without `--entrypoint` hangs until job timeout. `timeout 60` is a
+          # belt-and-braces guard matching ci.yml's docker-build check.
+          #
+          # Require `-type f -perm /111` (executable regular files) so our own
+          # non-executable assets under /app — e.g. compiled JS modules in
+          # /app/dist/ (ansible-venv.js, transport/ansible/e2guardian.js,
+          # transport/timekpr-mirror/*) and our YAML playbooks in
+          # /app/ansible/playbooks/ (e2guardian-filtering.yml) — never
+          # false-positive, while any bundled GPL binary under /usr,
+          # /usr/local/bin, /bin, /sbin, /opt, or /app is caught.
+          FOUND=$(timeout 60 docker run --rm --entrypoint sh pct-dashboard:license-check -c '
+            set -e
+            find /usr /usr/local/bin /bin /sbin /opt /app \
+              -type f -perm /111 \
               \( \
-                -name 'ansible' \
-                -o -name 'ansible-*' \
-                -o -name 'ansible_*' \
-                -o -name 'timekpr*' \
-                -o -name 'e2guardian*' \
-                -o -name 'adguardhome' \
-              \) \
-              -type f \
-            2>/dev/null || true)
+                -name "ansible" \
+                -o -name "ansible-*" \
+                -o -name "ansible_*" \
+                -o -name "timekpr*" \
+                -o -name "e2guardian*" \
+                -o -iname "adguardhome" \
+              \)
+          ')
 
           if [ -n "$FOUND" ]; then
             echo ""
             echo "ERROR: GPL binaries found inside the Docker image:"
-            echo "$FOUND"
+            echo "$FOUND" | sort -u
             echo ""
             echo "These tools must be kept out of the image."
             echo "See docs/licensing-analysis.md for the rules and reasoning."
