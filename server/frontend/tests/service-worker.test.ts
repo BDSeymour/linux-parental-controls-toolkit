@@ -50,6 +50,8 @@ describe("service-worker", () => {
   const listeners = new Map<string, SwEventListener>();
   let cacheStore: ReturnType<typeof makeCacheStore>;
   let fetchMock: ReturnType<typeof vi.fn>;
+  let claimMock: ReturnType<typeof vi.fn>;
+  let deleteCacheMock: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
     vi.resetModules();
@@ -59,6 +61,8 @@ describe("service-worker", () => {
       "/_app/immutable/entry/app.abc123.js": new Response("cached-js", { status: 200 }),
     });
     fetchMock = vi.fn();
+    claimMock = vi.fn(async () => {});
+    deleteCacheMock = vi.fn(async () => true);
 
     vi.stubGlobal("self", {
       location: { origin: "https://parent.local" },
@@ -66,12 +70,12 @@ describe("service-worker", () => {
         listeners.set(type, cb);
       },
       skipWaiting: vi.fn(async () => {}),
-      clients: { claim: vi.fn(async () => {}) },
+      clients: { claim: claimMock },
     });
     vi.stubGlobal("caches", {
       open: vi.fn(async () => cacheStore),
       keys: vi.fn(async () => ["pct-app-shell-old", "pct-app-shell-test-v1"]),
-      delete: vi.fn(async () => true),
+      delete: deleteCacheMock,
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -100,6 +104,21 @@ describe("service-worker", () => {
     ]);
   });
 
+  it("prunes stale caches and claims clients on activate", async () => {
+    const activate = listeners.get("activate")!;
+    let pending: Promise<unknown> | undefined;
+    activate({
+      waitUntil: (promise: Promise<unknown>) => {
+        pending = promise;
+      },
+    });
+    await pending;
+
+    expect(deleteCacheMock).toHaveBeenCalledTimes(1);
+    expect(deleteCacheMock).toHaveBeenCalledWith("pct-app-shell-old");
+    expect(claimMock).toHaveBeenCalledOnce();
+  });
+
   it("serves /app navigation network-first when online", async () => {
     const networkResponse = new Response("<html>fresh app</html>", { status: 200 });
     fetchMock.mockResolvedValue(networkResponse);
@@ -113,16 +132,33 @@ describe("service-worker", () => {
     expect(await response.text()).toBe("<html>fresh app</html>");
   });
 
-  it("falls back to precached /app shell when navigation is offline", async () => {
-    fetchMock.mockRejectedValue(new TypeError("NetworkError"));
+  it.each(["https://parent.local/app", "https://parent.local/app/settings"])(
+    "falls back to precached /app shell when %s navigation is offline",
+    async (url) => {
+      fetchMock.mockRejectedValue(new TypeError("NetworkError"));
 
-    const event = makeFetchEvent("https://parent.local/app", { mode: "navigate" });
-    listeners.get("fetch")!(event);
+      const event = makeFetchEvent(url, { mode: "navigate" });
+      listeners.get("fetch")!(event);
 
-    expect(event.respondWith).toHaveBeenCalledOnce();
-    const response = await event.respondWith.mock.calls[0]![0];
-    expect(cacheStore.match).toHaveBeenCalledWith("/app");
-    expect(await response.text()).toBe("<html>cached app</html>");
+      expect(event.respondWith).toHaveBeenCalledOnce();
+      const response = await event.respondWith.mock.calls[0]![0];
+      expect(cacheStore.match).toHaveBeenCalledWith("/app");
+      expect(await response.text()).toBe("<html>cached app</html>");
+    },
+  );
+
+  it("passes /admin and /api/* requests through without SW interception", () => {
+    for (const url of [
+      "https://parent.local/admin",
+      "https://parent.local/api/app/status",
+    ]) {
+      const event = makeFetchEvent(url, { mode: "navigate" });
+      listeners.get("fetch")!(event);
+
+      expect(event.respondWith).not.toHaveBeenCalled();
+    }
+    expect(cacheStore.match).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("serves hashed static assets in PRECACHE_PATHS cache-first", async () => {
@@ -134,14 +170,5 @@ describe("service-worker", () => {
     expect(cacheStore.match).toHaveBeenCalledWith("/_app/immutable/entry/app.abc123.js");
     expect(fetchMock).not.toHaveBeenCalled();
     expect(await response.text()).toBe("cached-js");
-  });
-
-  it("bypasses the service worker cache for /api/* requests", () => {
-    const event = makeFetchEvent("https://parent.local/api/app/status");
-    listeners.get("fetch")!(event);
-
-    expect(event.respondWith).not.toHaveBeenCalled();
-    expect(cacheStore.match).not.toHaveBeenCalled();
-    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

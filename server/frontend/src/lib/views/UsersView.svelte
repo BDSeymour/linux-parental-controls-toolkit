@@ -1,9 +1,11 @@
 <!--
   Users editor (#53): the first full CRUD surface, the pattern the deferred
   editors repeat. Loads `/api/users` on mount (browser only — the page is
-  prerendered to a static shell), supports create, inline edit, and delete.
-  All calls go through the typed `$lib/api/users` wrappers; errors are surfaced
-  inline rather than thrown away.
+  prerendered to a static shell), displays each user's numeric `User #`, and
+  supports create, inline edit, delete, and per-user `/app` PIN management
+  (#112). All calls go through the typed `$lib/api/users` and
+  `$lib/api/user-pins` wrappers; errors are surfaced inline rather than thrown
+  away.
 
   UI consolidation: the User Groups editor used to be its own top-level nav
   section. It is closely related (groups bundle the users managed here), so it
@@ -53,7 +55,7 @@
   let pinEditingId = $state<number | null>(null);
   let pinDraft = $state("");
   let pinValidationError = $state<string | null>(null);
-  let pinPendingId = $state<number | null>(null);
+  let pinPendingIds = $state<Record<number, boolean>>({});
 
   onMount(() => usersResource.load());
 
@@ -144,6 +146,7 @@
       if (pinEditingId === user.id) {
         cancelPinEdit();
       }
+      delete pinPendingIds[user.id];
       usersResource.set(usersResource.items.filter((u) => u.id !== user.id));
     } catch (err) {
       error = messageOf(err);
@@ -170,7 +173,7 @@
       return;
     }
     pinValidationError = null;
-    pinPendingId = userId;
+    pinPendingIds[userId] = true;
     error = null;
     try {
       const res = await setUserPin(userId, { pin: pinDraft });
@@ -180,12 +183,12 @@
     } catch (err) {
       error = messageOf(err);
     } finally {
-      pinPendingId = null;
+      delete pinPendingIds[userId];
     }
   }
 
   async function handleClearPin(userId: number): Promise<void> {
-    pinPendingId = userId;
+    pinPendingIds[userId] = true;
     error = null;
     try {
       const res = await clearUserPin(userId);
@@ -196,7 +199,7 @@
     } catch (err) {
       error = messageOf(err);
     } finally {
-      pinPendingId = null;
+      delete pinPendingIds[userId];
     }
   }
 
@@ -265,6 +268,7 @@
       <tbody>
         {#each usersResource.items as user (user.id)}
           {@const pinState = pinStates[user.id]}
+          {@const pinPending = Boolean(pinPendingIds[user.id])}
           <tr>
             <td class="muted num">{user.id}</td>
             {#if editingId === user.id}
@@ -282,7 +286,7 @@
             {/if}
             <td class="pin-cell">
               {#if pinEditingId === user.id}
-                <form class="pin-form" onsubmit={(e) => handleSavePin(e, user.id)}>
+                <form class="pin-form" onsubmit={(e) => handleSavePin(e, user.id)} novalidate>
                   <input
                     type="password"
                     inputmode="numeric"
@@ -291,18 +295,18 @@
                     maxlength="10"
                     placeholder="4–10 digits"
                     bind:value={pinDraft}
-                    disabled={pinPendingId === user.id}
+                    disabled={pinPending}
                     aria-label="PIN for {user.displayName}"
                     autocomplete="new-password"
                   />
-                  <button type="submit" disabled={pinPendingId === user.id}>
-                    {pinPendingId === user.id ? "Saving…" : "Save PIN"}
+                  <button type="submit" disabled={pinPending}>
+                    {pinPending ? "Saving…" : "Save PIN"}
                   </button>
                   <button
                     type="button"
                     class="ghost"
                     onclick={cancelPinEdit}
-                    disabled={pinPendingId === user.id}
+                    disabled={pinPending}
                   >
                     Cancel
                   </button>
@@ -322,7 +326,7 @@
                       type="button"
                       class="ghost"
                       onclick={() => startPinEdit(user.id)}
-                      disabled={pinPendingId === user.id}
+                      disabled={pinPending}
                     >
                       Change PIN
                     </button>
@@ -330,9 +334,9 @@
                       type="button"
                       class="ghost"
                       onclick={() => handleClearPin(user.id)}
-                      disabled={pinPendingId === user.id}
+                      disabled={pinPending}
                     >
-                      {pinPendingId === user.id ? "Clearing…" : "Clear PIN"}
+                      {pinPending ? "Clearing…" : "Clear PIN"}
                     </button>
                   {:else}
                     <span class="pin-badge">Not set</span>
@@ -340,7 +344,7 @@
                       type="button"
                       class="ghost"
                       onclick={() => startPinEdit(user.id)}
-                      disabled={pinPendingId === user.id}
+                      disabled={pinPending}
                     >
                       Set PIN
                     </button>

@@ -35,9 +35,8 @@ const CACHE = `pct-app-shell-${version}`;
 // is not a PWA and is left to the network.
 const APP_SHELL = prerendered.filter((path) => path === "/app" || path.startsWith("/app/"));
 
-// Immutable, content-hashed assets plus the static files we want available
-// offline. Stored as a Set for O(1) membership checks in the fetch handler
-// (excluding `APP_SHELL` so `/app` never hits cache-first lookup).
+// Immutable assets (`build` + `files`) are served cache-first; `PRECACHE`
+// also includes `APP_SHELL` for offline fallback via `networkFirstShell`.
 const PRECACHE = [...build, ...files, ...APP_SHELL];
 const PRECACHE_PATHS = new Set([...build, ...files]);
 

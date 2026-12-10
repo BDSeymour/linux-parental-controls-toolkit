@@ -57,15 +57,18 @@ function user(overrides: Partial<UserResponse> = {}): UserResponse {
 
 beforeEach(() => {
   resetResources();
-  listUsers.mockReset();
-  getUserPinStatus.mockReset();
-  setUserPin.mockReset();
-  clearUserPin.mockReset();
+  vi.clearAllMocks();
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
+
+function renderSingleUser(pinSet: boolean): void {
+  listUsers.mockResolvedValue([user({ id: 7, displayName: "Alice" })]);
+  getUserPinStatus.mockResolvedValue({ pinSet });
+  render(UsersView);
+}
 
 describe("UsersView user ID & PIN controls", () => {
   it("displays each user's numeric id alongside their name and PIN status", async () => {
@@ -91,11 +94,8 @@ describe("UsersView user ID & PIN controls", () => {
   });
 
   it("validates PIN format client-side and saves a valid PIN", async () => {
-    listUsers.mockResolvedValue([user({ id: 7, displayName: "Alice" })]);
-    getUserPinStatus.mockResolvedValue({ pinSet: false });
+    renderSingleUser(false);
     setUserPin.mockResolvedValue({ pinSet: true });
-
-    render(UsersView);
     const setBtn = await screen.findByRole("button", { name: "Set PIN" });
     await fireEvent.click(setBtn);
 
@@ -116,11 +116,8 @@ describe("UsersView user ID & PIN controls", () => {
   });
 
   it("clears an existing PIN and updates the row back to Not set", async () => {
-    listUsers.mockResolvedValue([user({ id: 7, displayName: "Alice" })]);
-    getUserPinStatus.mockResolvedValue({ pinSet: true });
+    renderSingleUser(true);
     clearUserPin.mockResolvedValue({ pinSet: false });
-
-    render(UsersView);
     const clearBtn = await screen.findByRole("button", { name: "Clear PIN" });
     await fireEvent.click(clearBtn);
 
@@ -130,11 +127,8 @@ describe("UsersView user ID & PIN controls", () => {
   });
 
   it("surfaces API errors from PIN mutations inline", async () => {
-    listUsers.mockResolvedValue([user({ id: 7, displayName: "Alice" })]);
-    getUserPinStatus.mockResolvedValue({ pinSet: true });
+    renderSingleUser(true);
     clearUserPin.mockRejectedValue(new ApiError(500, "internal", "Unable to clear PIN."));
-
-    render(UsersView);
     const clearBtn = await screen.findByRole("button", { name: "Clear PIN" });
     await fireEvent.click(clearBtn);
 
