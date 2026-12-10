@@ -15,7 +15,7 @@ The image is **dashboard code only**:
   the compiled output and production dependencies).
 - The `dashboard` Node package and its non-GPL npm dependencies
   (Fastify, zod, Drizzle ORM, better-sqlite3, ssh2, croner, argon2,
-  jose, etc.), plus the static frontend build.
+  etc.), plus the static frontend build.
 - A stock Python 3 interpreter (PSF-licensed, from the distro's
   `python3-venv` package). It exists **solely** so first-run setup can
   create the isolated Ansible venv in the data volume; no dashboard
@@ -152,6 +152,66 @@ starts anyway with the affected feature disabled and surfaces an error
 in the admin UI. Core functionality (Timekpr policy, ActivityWatch pull,
 e2guardian via Ansible) is not blocked by a missing AdGuard Home.
 
+## Name resolution from the container
+
+Enrolment is client→server HTTP: it proves the *client can reach the
+dashboard*. But every push, health probe, and telemetry pull runs the other
+way — **dashboard → client over SSH** — and that direction is only as good as
+the dashboard container's ability to reach the client's recorded address.
+
+The trap: the container's DNS view is usually **not** your desktop's. A bare
+LAN name or mDNS address (`alice-pc`, `alice-pc.local`) that resolves from the
+admin's machine often does **not** resolve from inside the container, because
+the container has no mDNS resolver and may use a different DNS server. A client
+can then "enrol successfully" while the server can never actually reach it —
+exactly the failure mode the post-enrol connectivity check (below) exists to
+surface.
+
+To avoid it, enrol each client by an address the **container** can resolve:
+
+- **Prefer an IP address or a fully-qualified name** your DNS server serves
+  (`alice-pc.home.arpa`, `192.168.1.42`) over a bare hostname or a `.local`
+  mDNS name.
+- **Or teach the container the name.** In your compose file, either pin the
+  mapping with `extra_hosts:` (adds `/etc/hosts` entries):
+
+  ```yaml
+  services:
+    pct-dashboard:
+      extra_hosts:
+        - "alice-pc:192.168.1.42"
+  ```
+
+  or point the container at a DNS server that resolves your LAN names with
+  `dns:`.
+
+### Post-enrol connectivity verification (#354)
+
+The client installer runs a **server→client SSH self-test** after it authorizes
+the dashboard's key: `POST /api/clients/:id/verify-connection` (authenticated by
+the client's own per-client bearer token) makes the dashboard run the real
+resolve → TCP → SSH-auth → `exec true` ladder against the client and returns a
+classified verdict. The installer prints a pass/fail line with a
+class-specific remediation hint, and the outcome is recorded on the client so
+the admin Clients page shows "enrolled but never verified" distinctly from
+"verified reachable" and "verification failed (`<class>`)".
+
+The failure classes map to different fixes:
+
+| Class | What it means | Fix |
+| --- | --- | --- |
+| `dns` | The container can't resolve the client's recorded hostname | Enrol by IP/FQDN, or add `extra_hosts:` / `dns:` (above). |
+| `connection_refused` | Nothing is listening on the SSH port | `sshd` is down on the client — check `systemctl status ssh`. |
+| `timeout` | The host never answered | A firewall is blocking SSH, or the recorded address is stale. |
+| `auth` | The box answered but rejected the dashboard's key | The dashboard key isn't authorized for the `pct-agent` user — re-check `authorized_keys`. |
+| `handshake` | Connected, but the SSH handshake failed | An SSH version/config mismatch on the client. |
+
+A failed verification **warns loudly but never rolls back** the enrolment — the
+client is registered, and the offline queue already tolerates an unreachable
+client until the path is fixed. Before the first-run SSH-key bootstrap (#39) has
+run, the endpoint returns `503` and the installer notes the check isn't available
+yet.
+
 ## AdGuard Home deployment modes
 
 DNS filtering is optional and configurable through `PCT_ADGUARD_MODE`.
@@ -201,13 +261,42 @@ configuration:
   dashboard owns and manages. The dashboard names them with a stable
   prefix (e.g. `pct:alice-laptop`) so it can identify which clients are
   its responsibility and leave everything else alone.
-- **Blocked-services and custom-rule entries** scoped to those
-  dashboard-owned clients only. The dashboard never edits global rules,
-  upstream DNS, or DHCP settings.
+- **Custom filtering rules** in AdGuard's global user-rules list, each
+  scoped to a dashboard-owned client with a `$client=` modifier and all of
+  them bracketed by a dashboard marker block. AdGuard exposes no per-client
+  rule list over REST, so the global list is the only mechanism; the
+  dashboard reads it, replaces just its own marked block, and writes it
+  back, so the household's own hand-written rules are preserved. The
+  dashboard never edits upstream DNS or DHCP settings.
 
 This means the admin can keep using their existing AdGuard for
 household-wide blocklists, custom DNS, etc., without the dashboard
 clobbering any of it.
+
+### Per-client domain blocklists (the admin surface)
+
+The **DNS filtering** view under `/admin` (`#97`) is where per-client
+blocklists live. It surfaces the **active mode** and its health (so the
+admin can see where DNS rules end up, including the `external`-mode
+confinement note above), and — in `external` or `managed` mode — the
+per-device blocklist composed from policy, with an **Apply** action that
+pushes it to AdGuard over REST.
+
+The blocklist itself is not authored here: it is derived from the existing
+policy model. A device's DNS denies are the **always-on `deny` schedules on
+`domain`-kind activities** for the supervised users on that device (own and
+inherited group denies), authored in the Activities and Schedules editors.
+Each dashboard client (device) with reported IPs maps to one
+`pct:<friendly-name>` AdGuard client keyed on those IPs; a device with
+denies but no reported address is listed as *not enforced* until it
+re-enrols with an address. The full model — per-device (not per-user, since
+DNS carries no Linux UID) granularity, the rule-ownership marker, and the
+always-on-denies-only v1 scope — is recorded in
+[`docs/adr/0015-adguard-dns-filtering-model.md`](adr/0015-adguard-dns-filtering-model.md).
+
+In `disabled` mode the view shows an explanatory empty state rather than an
+editor; deny policy is still enforced at the web-proxy (e2guardian) layer
+where that is configured.
 
 ### License posture is identical in both modes
 
@@ -231,11 +320,14 @@ modelled on the AdGuard Home trichotomy above and decided in
 [`docs/adr/0011-server-hosted-upstream-package-mirror.md`](adr/0011-server-hosted-upstream-package-mirror.md)
 (tracking issue #389).
 
-> **Status:** this release ships the configuration seam only (issue #391).
-> The background fetch/refresh job (#392), the served apt index + enrol-time
-> advertisement (#393), and the client-side repo path (#394) land in
-> subsequent Phase-14 slices; setting `managed`/`external` has no runtime
-> effect yet.
+> **Status:** `managed` mode now fetches and serves. The config seam (#391),
+> the background fetch/refresh job (#392), and the served `.deb` + enrol-time
+> advertisement (#393, the ADR 0011 MVP) have landed. Still ahead: the
+> **client-side repo path** (#394, so the installer actually consumes the
+> advertisement) and the **GPG-signed apt index** with full `apt`
+> update/pinning/rollback semantics (the Phase-14 end-state under epic #163).
+> Until the client path lands, setting `managed` fetches + serves but no
+> installer points at it yet.
 
 | Mode | What the dashboard does | When to use it |
 |---|---|---|
@@ -255,6 +347,7 @@ PCT_TIMEKPR_MIRROR=managed
 PCT_TIMEKPR_MIRROR_DIR=/data/apt/timekpr        # apt repo lives here
 PCT_TIMEKPR_MIRROR_PACKAGE=timekpr-next         # or timekpr-next-beta
 PCT_TIMEKPR_MIRROR_VERSION=0.5.5                # optional: pin a version; newest if unset
+PCT_TIMEKPR_MIRROR_REFRESH_CRON="0 3 * * *"     # optional: refresh schedule (default 03:00 daily)
 
 # external — point at an apt repo you already host
 PCT_TIMEKPR_MIRROR=external
@@ -264,6 +357,39 @@ PCT_TIMEKPR_MIRROR_URL=https://apt.lan/timekpr
 The mirrored **package/channel is chosen on the server**
 (`PCT_TIMEKPR_MIRROR_PACKAGE`, stable or beta), so a client never has to
 know which channel it gets.
+
+### What `managed` mode serves (the MVP)
+
+Once the background job (#392) has fetched a `.deb`, the dashboard serves it
+over the LAN from the same Fastify process, alongside `/install-client.sh`:
+
+| Route | Response |
+|---|---|
+| `GET /apt/timekpr/manifest.json` | `{ "package", "version", "filename" }` for the currently-cached `.deb`, or `404` before the first successful fetch. |
+| `GET /apt/timekpr/<file>.deb` | The cached package bytes (`Content-Type: application/vnd.debian.binary-package`). Only a validated `.deb` basename that exists under the mirror dir is served; anything else `404`s. |
+
+At enrol, the response advertises these coordinates so the client
+(#394) can install without a Launchpad round-trip. The `timekprMirror`
+field mirrors the config trichotomy:
+
+```jsonc
+// managed, once a version is cached
+"timekprMirror": {
+  "mode": "managed",
+  "aptPath": "/apt/timekpr",          // join onto --server-url
+  "package": "timekpr-next",
+  "version": "0.5.5",                 // null until the first refresh
+  "debFilename": "timekpr-next_0.5.5_all.deb"  // null until the first refresh
+}
+// external: { "mode": "external", "url": "https://apt.lan/timekpr" }
+// disabled: { "mode": "disabled" }
+```
+
+The MVP contract is a **direct `.deb` download** (`apt-get install
+./<file>.deb`, which resolves the package's own dependencies from the
+client's existing distro repos). Signed apt-index semantics
+(`InRelease`/`Release.gpg`, `apt update`/pinning/rollback) are the
+Phase-14 end-state and are tracked separately.
 
 ### License posture
 
@@ -287,7 +413,7 @@ mode.
 ```yaml
 services:
   dashboard:
-    image: ghcr.io/benseymourodb/linux-parental-controls-toolkit:latest
+    image: ghcr.io/bdseymour/linux-parental-controls-toolkit:latest
     container_name: pct-dashboard
     restart: unless-stopped
     ports:
@@ -315,14 +441,16 @@ secrets:
 ```yaml
 services:
   dashboard:
-    image: ghcr.io/benseymourodb/linux-parental-controls-toolkit:latest
+    image: ghcr.io/bdseymour/linux-parental-controls-toolkit:latest
     container_name: pct-dashboard
     restart: unless-stopped
     ports:
       - "8000:8000"          # dashboard UI
       - "53:53/udp"          # AdGuard DNS
       - "53:53/tcp"          # AdGuard DNS
-      - "3000:3000"          # AdGuard's own admin UI (optional)
+      # AdGuard's web/REST UI stays bound to 127.0.0.1:<PCT_ADGUARD_ADMIN_PORT>
+      # for the dashboard only (ADR 0009); do not publish 3000:3000, and use
+      # `external` mode if you want direct browser access to AdGuard's UI.
     volumes:
       - pct_data:/data
     environment:
@@ -345,10 +473,12 @@ application-layer caveats behind a proxy.
 
 The reverse proxy is also where volumetric/DoS protection belongs — the
 dashboard does not rate-limit by request volume. It does apply a small
-per-IP **failed-attempt** limiter in the application layer to the two
-surfaces that face unauthenticated callers (the admin login and the
-token-authenticated `POST /api/clients/enrol` enrolment exchange, issue
-#154), as cheap defence-in-depth that holds even with no proxy in front;
+per-IP **failed-attempt** limiter in the application layer to the
+surfaces that face unauthenticated callers (the admin login
+`POST /api/auth/login`, the child PIN login `POST /api/app/session`
+keyed per `(user, IP)`, and the token-authenticated
+`POST /api/clients/enrol` enrolment exchange; issues #154, #112), as
+cheap defence-in-depth that holds even with no proxy in front;
 that is throttling of *failures*, not a substitute for proxy-level rate
 limiting. That limiter keys on `request.ip`; behind a proxy, set
 `PCT_TRUST_PROXY` (off by default) so it sees the real client IP rather
@@ -429,9 +559,10 @@ failed-attempt limiter" (#235).
   set is exactly what such a library exists to provide. Reconcile its
   managed tables with this repo's committed drizzle-kit migrations as
   part of that evaluation.
-- Client SSH access uses a single dedicated key generated on first run;
-  rotation is a one-click action in the dashboard that pushes a new key
-  via the existing connection.
+- Client SSH access uses a single dedicated Ed25519 key generated on first
+  run. One-click rotation from the dashboard UI is not yet implemented; to
+  rotate manually, replace the key pair under `/data/secrets/ssh/` and
+  update `authorized_keys` on each client.
 - **Integration-token throttling.** The machine-to-machine `/api/integrations/*`
   surface (per-integration bearer tokens minted from `/admin`, #114) is
   rate-limited **per token** so a noisy or misbehaving integrator can't
@@ -444,6 +575,44 @@ failed-attempt limiter" (#235).
   unauthenticated `401` carries none). Raise the limit for a chatty
   integrator, or lower it to tighten a shared LAN. This is per-IP-independent —
   it throttles the credential, not the source address.
+
+## Reaching clients over SSH — target selection
+
+By default the dashboard dials each client at the **hostname** it reported
+when it enrolled. In a homelab where the dashboard container runs on a bridge
+network, that hostname may not resolve — the container has no visibility of the
+LAN's mDNS/`.local` names or the router's DHCP hostname table — and every push
+to that client fails as "unreachable" even though the box is up. (This is a
+candidate cause of the `v0.1.0-alpha.5` all-clients-unreachable incident.)
+
+To work around it, set a **per-client SSH-target override**: the host string
+the transport connects to, used in preference to the hostname.
+
+- **Where:** the client's card in the admin **Clients** view has an *SSH
+  target* control (in edit mode). It offers one-click candidates drawn from the
+  addresses captured at enrol — the client's self-reported IP(s) and the source
+  IP the server observed the enrol request come from — or you can type any
+  hostname or IPv4/IPv6 literal. "Use hostname" clears the override.
+- **API:** `PATCH /api/clients/:id` with `{ "sshTarget": "192.168.1.50" }` sets
+  it; `{ "sshTarget": null }` clears it back to the hostname. The change is
+  audited like any other client edit.
+- **Effect:** the resolved target is `ssh_target ?? hostname`, applied across
+  the **direct SSH transport** — the `timekpra` policy push, the health probe,
+  the ActivityWatch telemetry pull, and the force-close — so those all dial the
+  same host. The card shows the *effective* target so what you see is what it
+  connects to. (The **Ansible-driven** paths — the e2guardian/AppArmor filter
+  pushes and the periodic re-apply — still address clients by hostname via the
+  generated inventory; extending the override to them is tracked as a
+  follow-up.)
+- **Default is unchanged:** with no override, behaviour is exactly as before
+  (dial the hostname), so existing clients need no action.
+- **Stale addresses:** self-reported IPs go stale under DHCP. Prefer a
+  DHCP reservation or a static address for a box you pin by IP; the post-enrol
+  connectivity check verifies against the *effective* target and can flag when
+  hostname resolution is the failure class.
+
+License boundary: unchanged — the transport still invokes `timekpra` as a
+subprocess over SSH; the override only changes which host string it dials.
 
 ## Backup and restore
 
@@ -561,15 +730,30 @@ Each category keys its "age" on the *end* of the record's relevant window, so
 a purge only ever removes data that is wholly in the past — an active or
 future-dated record can never be selected.
 
-This release ships the retention **configuration model and API** (#136) and the
-**per-entity deletion routines** (#138): one bounded, idempotent purge per
-category (`server/src/policy/purge.ts`, `purgeExpiredRecords`) that deletes
-strictly-expired rows in batches, so a large first run never holds a long write
-lock and an interrupted run resumes cleanly. What remains separate (#137) is the
-croner-scheduled job that *drives* these routines on a cadence, audits each run,
-and offers a dry-run/preview and a manual "run now". Only the global default
-lives in the environment — restart to change it; per-category overrides are
-runtime config and need no restart.
+Purging is **automatic**. A croner-scheduled job (#137) runs on the cadence set
+by `PCT_RETENTION_PURGE_CRON` (default `0 3 * * *` — 03:00 daily) and drives the
+per-entity deletion routines (#138, `server/src/policy/purge.ts`): one bounded,
+idempotent purge per category that deletes strictly-expired rows in batches
+(`PCT_RETENTION_PURGE_BATCH_SIZE`, default `1000`), so a large first run never
+holds a long write lock and an interrupted run resumes cleanly. The effective
+policy is rebuilt each pass, so a window change applies on the next run without a
+restart.
+
+Every run is recorded in a purge-run ledger (`retention_purge_runs`) — what each
+category's cutoff was and how many rows it deleted — so purges are observable;
+the admin retention page shows the last run. Admins can also trigger a run, or a
+side-effect-free **preview** that only counts what *would* be purged, through the
+admin API:
+
+- `POST /api/retention/purge` — run the purge now (recorded as a `manual` run).
+- `POST /api/retention/purge/preview` — dry run: per-category counts, deletes
+  and records nothing.
+- `GET /api/retention/purge/runs` — recent runs, newest first (the first is the
+  last-run summary).
+
+Only the global default and the purge cadence/batch size live in the
+environment — restart to change them; per-category overrides are runtime config
+and need no restart.
 
 ## Upgrade path
 

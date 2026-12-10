@@ -1,7 +1,7 @@
 # ADR 0003 — Behaviour when a user changes timezone mid-window
 
 - **Status:** Accepted (2026-06-16)
-- **Issue:** [#56](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/56)
+- **Issue:** [#56](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/56)
 - **Phase:** 2 (extends [ADR 0001](0001-budget-timezone.md))
 - **Supersedes:** the "Explicitly deferred" clause of
   [ADR 0001](0001-budget-timezone.md)

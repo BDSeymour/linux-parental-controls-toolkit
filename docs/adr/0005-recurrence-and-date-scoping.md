@@ -1,12 +1,12 @@
 # ADR 0005 — Recurrence and date-scoping model
 
 - **Status:** Accepted (2026-06-18)
-- **Issue:** [#139](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/139)
+- **Issue:** [#139](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/139)
 - **Phase:** 2 (decision); shapes the Phase 2 schema reservation
-  ([#146](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/146))
+  ([#146](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/146))
   and the Phase 4 resolver/transport
-  ([#143](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/143),
-  [#140](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/140))
+  ([#143](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/143),
+  [#140](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/140))
 
 ## Context
 
@@ -127,7 +127,7 @@ representation.
 
 Because resolution is rule-based, **recurrence rules are not dated data** and are
 never purged by retention. Data-retention enforcement
-([#135](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/135))
+([#135](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/135))
 targets only *dated* rows — `UsageSample` history, the `Grant` ledger, audit
 entries, and **date-specific** policy rows whose effective window lies wholly in
 the past (an `exception` past its `expires_at`, or a `schedule` past its
