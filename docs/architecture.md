@@ -400,7 +400,7 @@ managed in the admin UI.
 ### Planned integrator: next-digital-wall-calendar
 
 The longer-term goal is API compatibility with
-[next-digital-wall-calendar](https://github.com/BenSeymourODB/next-digital-wall-calendar),
+[next-digital-wall-calendar](https://github.com/BDSeymour/next-digital-wall-calendar),
 a family calendar and chore-tracking app, so that completing a chore or
 calendar event in the calendar app can grant screen-time rewards in the
 parental-controls toolkit. Example flow:

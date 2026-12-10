@@ -144,3 +144,20 @@ describe("integration.yml — Molecule job (#219)", () => {
     }
   });
 });
+
+describe("integration.yml — SSH target pull retry", () => {
+  it("retries docker pull for lscr.io/linuxserver/openssh-server before docker run", () => {
+    const sshJob = loadWorkflow().jobs["ssh-transport"];
+    expect(sshJob, "integration.yml is missing the `ssh-transport` job").toBeDefined();
+    const step = sshJob?.steps.find((s) =>
+      (s.run ?? "").includes("lscr.io/linuxserver/openssh-server:latest"),
+    );
+    expect(step, "ssh-transport job has no openssh-server step").toBeDefined();
+    const run = step?.run ?? "";
+    expect(run).toMatch(/if\s+docker pull\b/);
+    expect(run).toContain("for attempt in 1 2 3");
+    expect(run).toContain("sleep");
+    expect(run).toContain("exit 1");
+    expect(run.indexOf("docker pull")).toBeLessThan(run.indexOf("docker run"));
+  });
+});

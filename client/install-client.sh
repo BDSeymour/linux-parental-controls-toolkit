@@ -15,7 +15,9 @@
 #      token + the dashboard SSH public key
 #        -> POST <server>/api/clients/enrol (#77)
 #   4. authorize that SSH key for pct-agent and persist the bearer token
-#   5. run the post-install self-test (#80) if it is installed
+#   5. verify the dashboard can reach this client over SSH (#354)
+#        -> POST <server>/api/clients/<id>/verify-connection
+#   6. run the post-install self-test (#80) if it is installed
 #
 # License boundary (docs/licensing-analysis.md): this is pure bash orchestration.
 # The GPL tools come from the distribution's package manager / the projects' own
@@ -106,7 +108,11 @@ PCT_DPKG_QUERY="${PCT_DPKG_QUERY:-dpkg-query}"
 PCT_AGENT_PACKAGE="${PCT_AGENT_PACKAGE:-pct-client}"
 PCT_TIMEKPRA="${PCT_TIMEKPRA:-timekpra}"
 PCT_E2GUARDIAN="${PCT_E2GUARDIAN:-e2guardian}"
-PCT_AWSERVER="${PCT_AWSERVER:-aw-server}"
+# Optional explicit ActivityWatch binary override. When unset, the ActivityWatch
+# probe checks `${AW_PREFIX}/.pct-aw-version`, then the installed baseline binary
+# `${AW_PREFIX}/activitywatch/aw-server-rust/aw-server-rust`, then `aw-server-rust`
+# and `aw-server` on `$PATH`.
+PCT_AWSERVER="${PCT_AWSERVER:-}"
 # Explicit value overrides: when set, used verbatim instead of probing (handy
 # for tests and for installs where a probe can't see the tool).
 PCT_AGENT_VERSION="${PCT_AGENT_VERSION:-}"
@@ -261,13 +267,39 @@ pct_orch_detect_agent_version() {
     -W -f='${Version}' "$PCT_AGENT_PACKAGE"
 }
 
+# Detect ActivityWatch version: PCT_ACTIVITYWATCH_VERSION -> PCT_AWSERVER ->
+# AW_PREFIX (.pct-aw-version or aw-server-rust) -> aw-server-rust/aw-server on
+# PATH. Always succeeds (empty string if undetected).
+pct_orch_detect_activitywatch_version() {
+  if [ -n "$PCT_ACTIVITYWATCH_VERSION" ]; then
+    printf '%s' "$PCT_ACTIVITYWATCH_VERSION" | pct_orch_version_token
+    return 0
+  fi
+  if [ -n "${PCT_AWSERVER:-}" ]; then
+    pct_orch_detect_version "" "$PCT_AWSERVER" --version
+    return 0
+  fi
+  local prefix="${AW_PREFIX:-/opt/activitywatch}"
+  local stamp="${prefix}/.pct-aw-version"
+  local ver=""
+  [ -r "$stamp" ] && ver="$(pct_orch_version_token <"$stamp" || true)"
+  if [ -z "$ver" ]; then
+    local bin
+    for bin in "${prefix}/activitywatch/aw-server-rust/aw-server-rust" aw-server-rust aw-server; do
+      ver="$(pct_orch_detect_version "" "$bin" --version)"
+      [ -n "$ver" ] && break
+    done
+  fi
+  printf '%s' "$ver"
+}
+
 # The componentVersions JSON object for the managed tools, or the empty string
 # when none could be detected (the caller then omits the field entirely).
 pct_orch_build_component_versions_json() {
   local tk e2 aw
   tk="$(pct_orch_detect_version "$PCT_TIMEKPR_VERSION" "$PCT_TIMEKPRA" --version)"
   e2="$(pct_orch_detect_version "$PCT_E2GUARDIAN_VERSION" "$PCT_E2GUARDIAN" -v)"
-  aw="$(pct_orch_detect_version "$PCT_ACTIVITYWATCH_VERSION" "$PCT_AWSERVER" --version)"
+  aw="$(pct_orch_detect_activitywatch_version)"
   local parts=()
   [ -n "$tk" ] && parts+=("\"timekpr\":\"${tk}\"")
   [ -n "$e2" ] && parts+=("\"e2guardian\":\"${e2}\"")
@@ -367,6 +399,16 @@ pct_orch_json_number() {
   local field="$1" json
   json="$(cat)"
   if [[ "$json" =~ \"$field\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+}
+
+# Extract a top-level JSON boolean field's value ("true"/"false") from stdin, or
+# the empty string if absent. Used for the verify-connection `reachable` field.
+pct_orch_json_bool() {
+  local field="$1" json
+  json="$(cat)"
+  if [[ "$json" =~ \"$field\"[[:space:]]*:[[:space:]]*(true|false) ]]; then
     printf '%s' "${BASH_REMATCH[1]}"
   fi
 }
@@ -506,6 +548,101 @@ pct_orch_authorize_key() {
   pct_authorize_ssh_key "$ssh_pubkey"
 }
 
+# A one-line remediation hint for a classified verify-connection failure (#354),
+# mirroring the dashboard card's #353 hints — each root cause has a different fix.
+# `$2` is the client hostname, interpolated only into the dns hint.
+pct_orch_verify_hint() {
+  local failure_class="$1" hostname="$2"
+  case "$failure_class" in
+  dns)
+    printf "the dashboard cannot resolve '%s' from inside its container — enrol with an IP/FQDN, or add extra_hosts/dns to the dashboard's compose file" "$hostname"
+    ;;
+  connection_refused)
+    printf 'sshd is not answering on this client — check: systemctl status ssh'
+    ;;
+  timeout)
+    printf 'the host never answered — a firewall is blocking SSH, or the recorded address is stale'
+    ;;
+  auth)
+    printf "the dashboard's SSH key is not authorized for %s — re-check that user's ~/.ssh/authorized_keys" "$PCT_SSH_USER"
+    ;;
+  handshake)
+    printf 'the SSH handshake failed — an SSH version/config mismatch on this client'
+    ;;
+  *)
+    printf ''
+    ;;
+  esac
+}
+
+# Report a verify-connection response body (#354): a loud pass/fail verdict with
+# a class-specific remediation hint on failure. Never aborts — a failed verify is
+# a warning, not a rollback (the client is enrolled; the offline queue already
+# handles an unreachable client).
+pct_orch_report_verification() {
+  local response="$1" hostname="$2" reachable failure_class detail hint
+  reachable="$(printf '%s' "$response" | pct_orch_json_bool reachable)"
+  detail="$(printf '%s' "$response" | pct_orch_json_string detail)"
+  if [ "$reachable" = "true" ]; then
+    pct_ok "the dashboard reached this client over SSH — the server→client path works"
+    return 0
+  fi
+  failure_class="$(printf '%s' "$response" | pct_orch_json_string failureClass)"
+  pct_warn "the dashboard could NOT reach this client over SSH (${failure_class:-unknown}) — it is enrolled, but no push/probe/telemetry can flow until this is fixed"
+  hint="$(pct_orch_verify_hint "$failure_class" "$hostname")"
+  [ -n "$hint" ] && pct_warn "  → ${hint}"
+  [ -n "$detail" ] && pct_log "  detail: ${detail}"
+}
+
+# Prove the *dashboard can reach this client over SSH* (#354) — the direction
+# every push, probe, and telemetry pull uses, which enrolment (client→server
+# HTTP) never exercises. Runs after the dashboard's key is authorized, using the
+# per-client bearer token. Warns loudly on failure but never aborts the install.
+pct_orch_verify_connection() {
+  local server="$1" client_id="$2" bearer="$3" hostname="$4"
+  local url="${server%/}/api/clients/${client_id}/verify-connection"
+  pct_step "Verify the dashboard can reach this client over SSH"
+
+  if pct_is_dry_run; then
+    printf '%s %s\n' "$PCT_DRYRUN_PREFIX" \
+      "${PCT_CURL} -X POST ${url} (Authorization: Bearer <redacted>)" >&2
+    pct_orch_report_verification \
+      "${PCT_FAKE_VERIFY_RESPONSE:-{\"reachable\":true,\"detail\":\"dry-run\",\"verifiedAt\":\"1970-01-01T00:00:00.000Z\"}}" \
+      "$hostname"
+    return 0
+  fi
+
+  local body_file http
+  body_file="$(mktemp)"
+  if ! http="$(printf 'header = "Authorization: Bearer %s"\n' "$bearer" |
+    "$PCT_CURL" --config - \
+      --silent --show-error --max-time 40 \
+      --output "$body_file" --write-out '%{http_code}' \
+      --request POST \
+      --header "Content-Type: application/json" \
+      "$url")"; then
+    rm -f "$body_file"
+    pct_warn "could not reach the dashboard to run the connectivity self-test (${url}); the client is enrolled — verify later from the Clients page"
+    return 0
+  fi
+
+  case "$http" in
+  2??)
+    pct_orch_report_verification "$(cat "$body_file")" "$hostname"
+    ;;
+  503)
+    pct_warn "the dashboard can't run the SSH self-test yet (its SSH key isn't provisioned); expected before first-run keygen (#39) — verify later from the Clients page"
+    ;;
+  429)
+    pct_warn "the dashboard rate-limited the connectivity self-test; try again shortly or verify from the Clients page"
+    ;;
+  *)
+    pct_warn "the connectivity self-test returned HTTP ${http}; the client is enrolled — verify later from the Clients page"
+    ;;
+  esac
+  rm -f "$body_file"
+}
+
 # Step 7 (final): hand off to the post-install self-test (#80) if it is present.
 # It is a separate deliverable; until it lands the orchestrator notes it and
 # completes successfully rather than failing the install.
@@ -531,6 +668,13 @@ pct_install_client() {
   local server_url="$1" enrol_token="$2" ssh_user="$3"
   shift 3
   local users=("$@")
+
+  # Propagate the effective SSH principal (`--ssh-user` or `PCT_SSH_USER`) into
+  # both `PCT_SSH_USER` and `PCT_AGENT_USER` so `pct_orch_provision_agent`,
+  # `pct_orch_authorize_key`, verify hints, and `self-test.sh` all target the
+  # same account rather than silently falling back to `pct-agent`.
+  PCT_SSH_USER="$ssh_user"
+  PCT_AGENT_USER="$ssh_user"
 
   local hostname
   hostname="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo unknown)"
@@ -582,6 +726,10 @@ pct_install_client() {
       # Step: authorize the dashboard SSH key + persist the client bearer token.
       pct_orch_authorize_key "$ssh_pubkey"
       pct_orch_persist_credentials "$server_url" "$client_id" "$bearer"
+      # Step: prove the dashboard can reach us over SSH now that its key is
+      # authorized (#354). Enrolment only proved client→server; this closes the
+      # loop before the admin walks away thinking the install "worked".
+      pct_orch_verify_connection "$server_url" "$client_id" "$bearer" "$hostname"
     elif [ "$status" -eq "$PCT_ENROL_ALREADY_CODE" ]; then
       # Already enrolled (409): the account, sudoers, authorized key, and
       # baseline tools have still been reconciled above, so this is a successful
@@ -589,6 +737,9 @@ pct_install_client() {
       # --skip-enrol to silence the warning, or delete + re-enrol with a fresh
       # token for a true re-registration.)
       pct_warn "continuing without re-enrol; provision + baseline were still reconciled. Use --skip-enrol on an already-enrolled host, or delete the client and mint a fresh token to re-register."
+      # The connectivity self-test (#354) is deliberately NOT run here: it needs
+      # the per-client bearer token, which only a fresh enrol response carries
+      # (a 409 returns none). Re-verify from the dashboard Clients page instead.
     else
       # A real failure (bad/expired token, network) — pct_orch_enrol already
       # explained why; propagate so the run aborts.
@@ -597,7 +748,7 @@ pct_install_client() {
   fi
 
   # Step: self-test.
-  PCT_SUPERVISED_LIST="${users[*]}" pct_orch_self_test
+  PCT_AGENT_USER="$PCT_AGENT_USER" PCT_SUPERVISED_LIST="${users[*]}" pct_orch_self_test
 
   pct_ok "client enrolment complete for: ${users[*]}"
   if pct_is_dry_run; then
@@ -684,8 +835,16 @@ pct_orch_main() {
     esac
   done
 
-  # Surface the skip-enrol decision (flag or env) to pct_install_client.
+  if [[ ! "$ssh_user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || [ "$ssh_user" = "root" ]; then
+    pct_err "invalid --ssh-user '${ssh_user}' (must be a non-root Linux username matching [a-z_][a-z0-9_-]{0,31})"
+    return 2
+  fi
+
+  # Surface the skip-enrol and ssh-user decisions (flag or env) to
+  # pct_install_client and any sourced/subprocess helpers.
   PCT_SKIP_ENROL="$skip_enrol"
+  PCT_SSH_USER="$ssh_user"
+  PCT_AGENT_USER="$ssh_user"
 
   # A real run hard-requires the server URL, a one-time token, and at least one
   # supervised user. --skip-enrol relaxes the first two (no dashboard is

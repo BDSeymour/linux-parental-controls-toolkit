@@ -1,7 +1,7 @@
 # Plan — #142 Date-specific / future-dated rules (exception composition)
 
 Roadmap: `docs/roadmap.md` → Phase 13 (additive layer on the Phase 2/4 foundation).
-Issue: [#142](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/142).
+Issue: [#142](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/142).
 
 ## What already exists (no work needed)
 
