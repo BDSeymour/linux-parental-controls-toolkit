@@ -159,9 +159,6 @@ PCT_SUDO="${PCT_SUDO:-sudo}"
 PCT_RUN_USER_DIR="${PCT_RUN_USER_DIR:-/run/user}"
 PCT_USER_BUS_WAIT_ATTEMPTS="${PCT_USER_BUS_WAIT_ATTEMPTS:-5}"
 PCT_USER_BUS_WAIT_DELAY="${PCT_USER_BUS_WAIT_DELAY:-1}"
-# Aliases for the upgrade-restart seam (#347), defaulting to the shared knobs above.
-PCT_USER_SYSTEMCTL="${PCT_USER_SYSTEMCTL:-$PCT_SYSTEMCTL}"
-PCT_USER_RUNTIME_BASE="${PCT_USER_RUNTIME_BASE:-$PCT_RUN_USER_DIR}"
 
 # Restart/reload a system unit to APPLY a config change, but only when the config
 # actually changed across this run. `before` is a pct_file_checksum captured
@@ -355,6 +352,7 @@ pct_baseline_configure_sshd() {
 # --- step: ActivityWatch upstream bundle -----------------------------------
 
 pct_baseline_install_activitywatch() {
+  PCT_AW_VERSION_CHANGED=0
   pct_step "Install ActivityWatch ${AW_VERSION} (upstream release bundle)"
   local stamp="${AW_PREFIX}/.pct-aw-version"
   local prev=""
@@ -657,16 +655,9 @@ WantedBy=default.target
 EOF
 }
 
-# Best-effort restart of a supervised user's ActivityWatch `systemd --user`
-# units so an *upgraded* binary takes effect on a re-run. Skips cleanly when the
-# user has no per-user runtime dir (${PCT_USER_RUNTIME_BASE}/<uid>) — there is no
-# `systemd --user` bus to talk to, and the new binaries start clean on the user's
-# next login. The configure loop runs `loginctl enable-linger` just before this,
-# so on a re-run the runtime dir is usually already present; `try-restart` is a
-# no-op for an inactive unit, so only actually-running units are bounced. This is
-# per-user best-effort: a unit that will not restart is warned about, never
-# fatal, so one user's failure cannot abort the whole reconcile mid-way. Dry-run
-# prints the conditional intent (mirrors pct_apply_change).
+# Best-effort `try-restart` of a supervised user's active ActivityWatch
+# `systemd --user` units on upgrade (#347). Skips when no `--user` bus socket
+# exists (new binaries take effect on next login); unit errors warn only.
 pct_aw_restart_user_units() {
   local user="$1" uid="$2"
   if pct_is_dry_run; then
@@ -674,21 +665,21 @@ pct_aw_restart_user_units() {
       "$PCT_DRYRUN_PREFIX" "$user" >&2
     return 0
   fi
-  local runtime="${PCT_USER_RUNTIME_BASE}/${uid}"
-  if [ -z "$uid" ] || [ ! -d "$runtime" ]; then
-    pct_log "user ${user}'s systemd --user runtime dir is absent; upgraded ActivityWatch takes effect on next login"
+  local runtime="${PCT_RUN_USER_DIR}/${uid}"
+  local bus_path="${runtime}/bus"
+  if [ -z "$uid" ] || [ ! -S "$bus_path" ]; then
+    pct_log "user ${user}'s systemd --user bus is absent; upgraded ActivityWatch takes effect on next login"
     return 0
   fi
   pct_log "ActivityWatch upgraded; restarting ${user}'s active --user units to apply"
   local svc
   for svc in aw-server aw-watcher-afk aw-watcher-window; do
-    # Warn-and-continue: a single unit failing to bounce (or a not-quite-ready
-    # bus right after enable-linger) must not abort the reconcile under `set -e`
-    # — the upgrade is picked up on next login regardless.
+    # Warn-and-continue: a single unit failing to bounce must not abort the
+    # reconcile under `set -e` — the upgrade is picked up on next login.
     "$PCT_SUDO" -u "$user" env \
       "XDG_RUNTIME_DIR=${runtime}" \
-      "DBUS_SESSION_BUS_ADDRESS=unix:path=${runtime}/bus" \
-      "$PCT_USER_SYSTEMCTL" --user try-restart "${svc}.service" ||
+      "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
+      "$PCT_SYSTEMCTL" --user try-restart "${svc}.service" ||
       pct_warn "could not restart ${user}'s ${svc}.service; it will pick up the ActivityWatch upgrade on next login"
   done
 }
