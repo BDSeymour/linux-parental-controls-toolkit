@@ -2,10 +2,10 @@
 
 Part of the server-hosted `timekpr-next` mirror epic (**#389**), the third
 implementation slice. The config seam
-([#391](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/391),
+([#391](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/391),
 merged) built the `PCT_TIMEKPR_MIRROR` mode + `/data/apt/timekpr` layout; the
 background fetch/refresh job
-([#392](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/392),
+([#392](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/392),
 merged) keeps that directory current with the upstream `.deb`. This slice
 **exposes** what #392 caches and **tells clients about it**.
 
