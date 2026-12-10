@@ -89,7 +89,7 @@ export interface PlatformPolicyRunner {
   readonly platform: Platform;
   /** Push the resolved effective policy to the client. */
   enforce(ctx: PolicyEnforcementContext): Promise<void>;
-  /** Lift the account's enforcement back to unrestricted after an unlink (#253). */
+  /** Lift the account's enforcement back to unrestricted after an unlink (#253) or user deletion. */
   unmanage(ctx: PolicyUnmanageContext): Promise<void>;
 }
 

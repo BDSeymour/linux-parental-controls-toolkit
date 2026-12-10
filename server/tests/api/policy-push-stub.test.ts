@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SESSION_COOKIE } from "../../src/auth/session.js";
 import { loadSettings } from "../../src/config.js";
+import { createClient, createUser, upsertLink } from "../../src/policy/repository.js";
 import {
   createLinuxPolicyRunner,
   createPlatformRunnerRegistry,
@@ -19,11 +20,10 @@ import { PUSH_STUB_COMPONENT, PUSH_STUB_MESSAGE } from "../../src/transport/stub
 import { buildTestApp, type TestApp } from "../helpers/app.js";
 import { testDb } from "../helpers/db.js";
 
-/** Settings with a secret, a seeded admin, and `info` logging (so the stub's
- * `info` lines reach the capture stream). */
-function configuredSettings() {
+/** Settings with a secret, a seeded admin, and configurable log level. */
+function configuredSettings(logLevel: "info" | "silent" = "info") {
   return loadSettings({
-    PCT_LOG_LEVEL: "info",
+    PCT_LOG_LEVEL: logLevel,
     PCT_SECRET_KEY: "push-stub-test-secret",
     PCT_ADMIN_USERNAME: "ben",
     PCT_ADMIN_PASSWORD: "hunter2",
@@ -441,6 +441,13 @@ describe("stub transport push on policy change (#54)", () => {
   });
 });
 
+const UNMANAGE_CALLS = [
+  "setTimeLimits:86400,86400,86400,86400,86400,86400,86400",
+  "setTimeLimitWeek:604800",
+  "setTimeLimitMonth:2678400",
+  "setWeeklyAllowedHours:7",
+];
+
 describe("DELETE /api/users/:id live unmanage wiring (#444)", () => {
   let harness: TestApp;
   let cookie: string;
@@ -468,12 +475,7 @@ describe("DELETE /api/users/:id live unmanage wiring (#444)", () => {
     harness = buildTestApp({
       db,
       appOptions: {
-        settings: loadSettings({
-          PCT_LOG_LEVEL: "silent",
-          PCT_SECRET_KEY: "push-stub-test-secret",
-          PCT_ADMIN_USERNAME: "ben",
-          PCT_ADMIN_PASSWORD: "hunter2",
-        }),
+        settings: configuredSettings("silent"),
         policyPush: {
           dispatcher: createPolicyPushDispatcher({
             db,
@@ -500,79 +502,34 @@ describe("DELETE /api/users/:id live unmanage wiring (#444)", () => {
     await harness.close();
   });
 
-  function auth(opts: InjectOptions) {
-    return harness.app.inject({ ...opts, headers: { ...opts.headers, cookie } });
+  function deleteUser(userId: number) {
+    return harness.app.inject({
+      method: "DELETE",
+      url: `/api/users/${userId}`,
+      headers: { cookie },
+    });
   }
 
   it("unmanages every linked client when a user is deleted", async () => {
-    const userId = (
-      await auth({ method: "POST", url: "/api/users", payload: { displayName: "Alice" } })
-    ).json().id;
-    const c1 = (
-      await auth({
-        method: "POST",
-        url: "/api/clients",
-        payload: { hostname: "mint-01", sshUser: "pct-agent" },
-      })
-    ).json().id;
-    const c2 = (
-      await auth({
-        method: "POST",
-        url: "/api/clients",
-        payload: { hostname: "mint-02", sshUser: "pct-agent" },
-      })
-    ).json().id;
-    await auth({
-      method: "PUT",
-      url: `/api/users/${userId}/clients/${c1}`,
-      payload: { osUsername: "alice1", osUserRef: "1001" },
-    });
-    await auth({
-      method: "PUT",
-      url: `/api/users/${userId}/clients/${c2}`,
-      payload: { osUsername: "alice2", osUserRef: "1002" },
-    });
-    calls.length = 0;
+    const userId = createUser(harness.db, { displayName: "Alice" }).id;
+    const c1 = createClient(harness.db, { hostname: "mint-01", sshUser: "pct-agent" }).id;
+    const c2 = createClient(harness.db, { hostname: "mint-02", sshUser: "pct-agent" }).id;
+    upsertLink(harness.db, userId, c1, { osUsername: "alice1", osUserRef: "1001" });
+    upsertLink(harness.db, userId, c2, { osUsername: "alice2", osUserRef: "1002" });
 
-    const del = await auth({ method: "DELETE", url: `/api/users/${userId}` });
-    expect(del.statusCode).toBe(204);
-
-    await vi.waitFor(() => {
-      expect(calls).toHaveLength(2);
-    });
+    expect((await deleteUser(userId)).statusCode).toBe(204);
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
     expect(calls).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({
-          hostname: "mint-01",
-          username: "alice1",
-          calls: [
-            "setTimeLimits:86400,86400,86400,86400,86400,86400,86400",
-            "setTimeLimitWeek:604800",
-            "setTimeLimitMonth:2678400",
-            "setWeeklyAllowedHours:7",
-          ],
-        }),
-        expect.objectContaining({
-          hostname: "mint-02",
-          username: "alice2",
-          calls: [
-            "setTimeLimits:86400,86400,86400,86400,86400,86400,86400",
-            "setTimeLimitWeek:604800",
-            "setTimeLimitMonth:2678400",
-            "setWeeklyAllowedHours:7",
-          ],
-        }),
+        { hostname: "mint-01", username: "alice1", calls: UNMANAGE_CALLS },
+        { hostname: "mint-02", username: "alice2", calls: UNMANAGE_CALLS },
       ]),
     );
   });
 
   it("handles deleting a user with zero links cleanly", async () => {
-    const userId = (
-      await auth({ method: "POST", url: "/api/users", payload: { displayName: "Unlinked" } })
-    ).json().id;
-
-    const del = await auth({ method: "DELETE", url: `/api/users/${userId}` });
-    expect(del.statusCode).toBe(204);
+    const userId = createUser(harness.db, { displayName: "Unlinked" }).id;
+    expect((await deleteUser(userId)).statusCode).toBe(204);
     await Promise.resolve();
     expect(calls).toHaveLength(0);
   });
