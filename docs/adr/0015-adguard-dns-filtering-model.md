@@ -1,11 +1,11 @@
 # ADR 0015 — AdGuard DNS filtering is per-device, composed from policy into marked `user_rules`
 
 - **Status:** Accepted (2026-08-23)
-- **Issue:** [#97](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/97)
+- **Issue:** [#97](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/97)
 - **Phase:** 7 (DNS filtering, optional). Builds on the mode router
-  ([#95](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/95)),
-  the REST client ([#94](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/94)),
-  and the managed supervisor (ADR 0009 / [#96](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/96)).
+  ([#95](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/95)),
+  the REST client ([#94](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/94)),
+  and the managed supervisor (ADR 0009 / [#96](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/96)).
 
 ## Context
 

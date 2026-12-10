@@ -15,7 +15,7 @@ The image is **dashboard code only**:
   the compiled output and production dependencies).
 - The `dashboard` Node package and its non-GPL npm dependencies
   (Fastify, zod, Drizzle ORM, better-sqlite3, ssh2, croner, argon2,
-  jose, etc.), plus the static frontend build.
+  etc.), plus the static frontend build.
 - A stock Python 3 interpreter (PSF-licensed, from the distro's
   `python3-venv` package). It exists **solely** so first-run setup can
   create the isolated Ansible venv in the data volume; no dashboard
@@ -320,11 +320,13 @@ modelled on the AdGuard Home trichotomy above and decided in
 [`docs/adr/0011-server-hosted-upstream-package-mirror.md`](adr/0011-server-hosted-upstream-package-mirror.md)
 (tracking issue #389).
 
-> **Status:** this release ships the configuration seam only (issue #391).
-> The background fetch/refresh job (#392), the served apt index + enrol-time
-> advertisement (#393), and the client-side repo path (#394) land in
-> subsequent Phase-14 slices; setting `managed`/`external` has no runtime
-> effect yet.
+> **Status:** the configuration seam (#391) and the background
+> fetch/refresh job (#392, scheduled via `PCT_TIMEKPR_MIRROR_REFRESH_CRON`)
+> are shipped: in `managed` mode the server fetches and refreshes the
+> `.deb` artifacts into `PCT_TIMEKPR_MIRROR_DIR` on boot and on schedule.
+> The served signed apt index + enrol-time advertisement (#393) and the
+> client-side repo path (#394) land in subsequent Phase-14 slices, so
+> clients do not yet consume the mirror automatically.
 
 | Mode | What the dashboard does | When to use it |
 |---|---|---|
@@ -344,6 +346,7 @@ PCT_TIMEKPR_MIRROR=managed
 PCT_TIMEKPR_MIRROR_DIR=/data/apt/timekpr        # apt repo lives here
 PCT_TIMEKPR_MIRROR_PACKAGE=timekpr-next         # or timekpr-next-beta
 PCT_TIMEKPR_MIRROR_VERSION=0.5.5                # optional: pin a version; newest if unset
+PCT_TIMEKPR_MIRROR_REFRESH_CRON="0 3 * * *"     # optional: refresh schedule (default 03:00 daily)
 
 # external — point at an apt repo you already host
 PCT_TIMEKPR_MIRROR=external
@@ -376,7 +379,7 @@ mode.
 ```yaml
 services:
   dashboard:
-    image: ghcr.io/benseymourodb/linux-parental-controls-toolkit:latest
+    image: ghcr.io/bdseymour/linux-parental-controls-toolkit:latest
     container_name: pct-dashboard
     restart: unless-stopped
     ports:
@@ -404,14 +407,18 @@ secrets:
 ```yaml
 services:
   dashboard:
-    image: ghcr.io/benseymourodb/linux-parental-controls-toolkit:latest
+    image: ghcr.io/bdseymour/linux-parental-controls-toolkit:latest
     container_name: pct-dashboard
     restart: unless-stopped
     ports:
       - "8000:8000"          # dashboard UI
       - "53:53/udp"          # AdGuard DNS
       - "53:53/tcp"          # AdGuard DNS
-      - "3000:3000"          # AdGuard's own admin UI (optional)
+      # AdGuard's web/REST UI binds 127.0.0.1:<PCT_ADGUARD_ADMIN_PORT> inside
+      # the container (ADR 0009), so only the dashboard reaches it — do not
+      # publish 3000:3000 (nothing listens on the container's external interface).
+      # To inspect AdGuard's own UI, either edit /data/adguard/conf/AdGuardHome.yaml
+      # (with auth configured) or run AdGuard separately in `external` mode.
     volumes:
       - pct_data:/data
     environment:
@@ -434,10 +441,12 @@ application-layer caveats behind a proxy.
 
 The reverse proxy is also where volumetric/DoS protection belongs — the
 dashboard does not rate-limit by request volume. It does apply a small
-per-IP **failed-attempt** limiter in the application layer to the two
-surfaces that face unauthenticated callers (the admin login and the
-token-authenticated `POST /api/clients/enrol` enrolment exchange, issue
-#154), as cheap defence-in-depth that holds even with no proxy in front;
+per-IP **failed-attempt** limiter in the application layer to the
+surfaces that face unauthenticated callers (the admin login
+`POST /api/auth/login`, the child PIN login `POST /api/app/session`
+keyed per `(user, IP)`, and the token-authenticated
+`POST /api/clients/enrol` enrolment exchange; issues #154, #112), as
+cheap defence-in-depth that holds even with no proxy in front;
 that is throttling of *failures*, not a substitute for proxy-level rate
 limiting. That limiter keys on `request.ip`; behind a proxy, set
 `PCT_TRUST_PROXY` (off by default) so it sees the real client IP rather
@@ -518,9 +527,11 @@ failed-attempt limiter" (#235).
   set is exactly what such a library exists to provide. Reconcile its
   managed tables with this repo's committed drizzle-kit migrations as
   part of that evaluation.
-- Client SSH access uses a single dedicated key generated on first run;
-  rotation is a one-click action in the dashboard that pushes a new key
-  via the existing connection.
+- Client SSH access uses a single dedicated Ed25519 key generated on first
+  run (see "First-run setup" step 4). Automated one-click key rotation from
+  the dashboard UI is planned but not yet implemented; to rotate the key
+  today, replace the key pair under `/data/secrets/ssh/` and update
+  `authorized_keys` on each enrolled client (or re-enrol).
 
 ## Reaching clients over SSH — target selection
 
