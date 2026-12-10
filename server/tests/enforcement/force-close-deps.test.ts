@@ -198,10 +198,30 @@ describe("createForceCloseDeps — forceCloseOverSsh", () => {
     expect(entry.context).toMatchObject({ clientId, userId, actor: "system" });
   });
 
-  it("treats pkill exit 1 (no matching process) as ok, not a failure", async () => {
+  it("treats pkill exit 1 with empty stderr (no matching process) as ok, not a failure", async () => {
     const { deps, record } = makeDeps({ ssh: { exec: vi.fn(async () => execOk(1)) } });
     await deps.forceCloseOverSsh({ client: clientFixture(), activity, userId });
-    expect((record.mock.calls[0]?.[0] as AuditEntry).outcome).toBe("ok");
+    const entry = record.mock.calls[0]?.[0] as AuditEntry;
+    expect(entry.outcome).toBe("ok");
+    expect(entry.errorMessage).toBeNull();
+  });
+
+  it("records pkill exit 1 with non-empty stderr (e.g. EPERM) as failed with stderr detail", async () => {
+    const { deps, record } = makeDeps({
+      ssh: {
+        exec: vi.fn(async () => ({
+          stdout: "",
+          stderr: "pkill: signalling pid 1234: Operation not permitted\n",
+          code: 1,
+          signal: null,
+        })),
+      },
+    });
+    await deps.forceCloseOverSsh({ client: clientFixture(), activity, userId });
+    const entry = record.mock.calls[0]?.[0] as AuditEntry;
+    expect(entry.outcome).toBe("failed");
+    expect(entry.exitCode).toBe(1);
+    expect(entry.errorMessage).toContain("Operation not permitted");
   });
 
   it("records a usage/fatal exit (2) as failed", async () => {
