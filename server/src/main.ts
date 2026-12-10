@@ -10,6 +10,7 @@
  * thin bootstrap whose only job is to validate settings, build the app,
  * install shutdown signal handlers, and listen.
  */
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -32,67 +33,33 @@ export interface BootstrapAppOptions {
   appOptions?: Omit<BuildAppOptions, "settings">;
 }
 
-interface BufferedKeyLogEntry {
-  obj: unknown;
-  msg: string | undefined;
-}
-
 /**
- * Run the pre-listen boot sequence: ensure the server's SSH key pair exists
- * before constructing the Fastify app so `buildAppServices()` loads the live
- * credentials on the very first boot of a fresh `/data` volume.
- *
- * Keygen failures (e.g. an unwritable data volume) are caught, buffered until
- * `app.log` exists, and logged at error level while the dashboard still starts
- * in keyless fallback mode rather than crashing.
+ * Run the pre-listen boot sequence: generate the server SSH key pair (#39)
+ * before `buildApp()` reads credentials, buffering pre-app log lines and any
+ * keygen error into `app.log` so an unwritable volume degrades gracefully.
  */
 export function bootstrapApp(options: BootstrapAppOptions = {}): FastifyInstance {
   const settings = options.settings ?? loadSettings();
+  const deferredLogs: ((log: FastifyInstance["log"]) => void)[] = [];
 
-  // Generate the server's SSH key pair on first run if absent (#39, Phase-4
-  // step) BEFORE `buildApp({ settings })` runs. `buildAppServices()` reads the
-  // private key via `loadSshCredentials()` to wire the live SSH policy-push
-  // transport (`verifier`, `prober`, `adjustTimeToday`, `pushPolicyNow`) and
-  // the Phase-8 enforcement pipeline; running keygen after `buildApp` leaves
-  // them permanently stuck on the keyless fallback until container restart.
-  //
-  // In-process at boot like the migrator (#49), so the image ships no
-  // ssh-keygen binary. Log calls and any keygen failure (e.g. an unwritable
-  // data volume) are buffered and flushed through `app.log` once Fastify's
-  // pino logger exists, keeping all startup output structured and allowing the
-  // dashboard to degrade gracefully instead of crashing
-  // (docs/server-deployment.md → "First-run setup").
-  const bufferedInfo: BufferedKeyLogEntry[] = [];
-  let keygenError: unknown;
-  let keygenFailed = false;
   try {
     ensureServerSshKeyPair({
       privateKeyPath: settings.sshPrivateKeyPath,
       publicKeyPath: settings.sshPublicKeyPath,
       log: {
         info: (obj, msg) => {
-          bufferedInfo.push({ obj, msg });
+          deferredLogs.push((log) => (msg !== undefined ? log.info(obj, msg) : log.info(obj)));
         },
       },
     });
   } catch (err) {
-    keygenFailed = true;
-    keygenError = err;
+    deferredLogs.push((log) =>
+      log.error({ err }, "server SSH key bootstrap failed; continuing without a key"),
+    );
   }
 
   const app = buildApp({ ...options.appOptions, settings });
-
-  for (const entry of bufferedInfo) {
-    if (entry.msg !== undefined) {
-      app.log.info(entry.obj, entry.msg);
-    } else {
-      app.log.info(entry.obj);
-    }
-  }
-  if (keygenFailed) {
-    app.log.error(keygenError, "server SSH key bootstrap failed; continuing without a key");
-  }
-
+  for (const emit of deferredLogs) emit(app.log);
   return app;
 }
 
@@ -181,10 +148,19 @@ async function main(): Promise<void> {
 }
 
 // Guard entrypoint execution so tests can import `bootstrapApp` without
-// binding a socket or installing process signal handlers.
-if (
-  process.argv[1] !== undefined &&
-  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
-) {
+// binding a socket or installing process signal handlers. Dereference symlinks
+// to match Node ESM's canonical `import.meta.url`.
+function isEntrypoint(argv1: string | undefined): boolean {
+  if (argv1 === undefined) return false;
+  let resolved: string;
+  try {
+    resolved = realpathSync(argv1);
+  } catch {
+    resolved = resolve(argv1);
+  }
+  return import.meta.url === pathToFileURL(resolved).href;
+}
+
+if (isEntrypoint(process.argv[1])) {
   void main();
 }

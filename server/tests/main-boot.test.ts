@@ -1,15 +1,6 @@
 /**
- * First-boot startup ordering tests for `src/main.ts` (`bootstrapApp`).
- *
- * Regression coverage for the fresh-`/data` SSH keygen race: `bootstrapApp`
- * must generate the server's Ed25519 key pair *before* `buildApp({ settings })`
- * runs, so `buildAppServices()` loads live SSH credentials on the very first
- * container boot (wiring `policyPush`'s `verifier`/`prober`/`adjustTimeToday`/
- * `pushPolicyNow` and a non-null `enforcementPipeline`) instead of permanently
- * falling back to the keyless stub until container restart.
- *
- * Also covers idempotent restart (never regenerating an existing key) and
- * graceful degradation when key generation fails on an unwritable volume.
+ * Boot-ordering tests for `bootstrapApp` (`src/main.ts`): first-boot SSH keygen
+ * before `buildApp()`, idempotent restarts, and graceful keyless degradation.
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,10 +15,8 @@ import type {
   PolicyPushTransport,
 } from "../src/transport/policy-push/index.js";
 
-// Spy wrapper around the REAL `createPolicyPushTransport` so we can observe
-// both (a) whether the SSH private key already existed on disk when
-// `buildAppServices()` constructed the transport and (b) the exact live vs
-// fallback `PolicyPushTransport` returned — without faking any production code.
+// Spy around the real `createPolicyPushTransport` to record whether the private
+// key already existed on disk when `buildAppServices()` constructed it.
 interface ObservedTransportBuild {
   keyExistedBeforeBuild: boolean;
   transport: PolicyPushTransport;
@@ -48,9 +37,8 @@ vi.mock("../src/transport/policy-push/index.js", async (importOriginal) => {
   };
 });
 
-// Spy wrapper around the REAL `ensureServerSshKeyPair` so happy-path tests run
-// real key generation on disk while the failure-path test can deterministically
-// simulate an unwritable `/data` volume (e.g. `EROFS`) even when tests run as root.
+// Spy around the real `ensureServerSshKeyPair` so happy paths write real keys
+// while the failure test simulates an unwritable volume even when run as root.
 vi.mock("../src/setup/ssh-keys.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/setup/ssh-keys.js")>();
   return {
@@ -60,29 +48,12 @@ vi.mock("../src/setup/ssh-keys.js", async (importOriginal) => {
 });
 
 import { hashToken } from "../src/auth/secret-token.js";
-import { loadSettings } from "../src/config.js";
+import { loadSettings, type Settings } from "../src/config.js";
 import { bootstrapApp } from "../src/main.js";
 import * as repo from "../src/policy/repository.js";
 import { clients } from "../src/policy/schema.js";
 import { ensureServerSshKeyPair } from "../src/setup/ssh-keys.js";
 
-/** Collect structured JSON log lines written by pino. */
-function collectStream(): {
-  stream: { write(msg: string): void };
-  lines: Record<string, unknown>[];
-} {
-  const lines: Record<string, unknown>[] = [];
-  return {
-    stream: {
-      write(msg: string) {
-        lines.push(JSON.parse(msg) as Record<string, unknown>);
-      },
-    },
-    lines,
-  };
-}
-
-/** Log in as the seeded admin and return a Cookie header for authenticated requests. */
 async function adminCookie(app: FastifyInstance): Promise<string> {
   const res = await app.inject({
     method: "POST",
@@ -106,16 +77,19 @@ describe("bootstrapApp first-boot SSH keygen ordering", () => {
   });
 
   afterEach(async () => {
-    while (openApps.length > 0) {
-      const app = openApps.pop();
-      if (app !== undefined) {
-        await app.close();
+    try {
+      while (openApps.length > 0) {
+        const app = openApps.pop();
+        if (app !== undefined) {
+          await app.close();
+        }
       }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
     }
-    rmSync(dataDir, { recursive: true, force: true });
   });
 
-  function freshSettings(overrides: Record<string, string> = {}) {
+  function freshSettings(): Settings {
     return loadSettings({
       DATABASE_URL: join(dataDir, "policy.sqlite"),
       PCT_SSH_PRIVATE_KEY_PATH: join(dataDir, "secrets", "ssh", "id_ed25519"),
@@ -125,29 +99,44 @@ describe("bootstrapApp first-boot SSH keygen ordering", () => {
       PCT_SECRET_KEY: "boot-test-secret-key",
       PCT_ADMIN_USERNAME: "admin",
       PCT_ADMIN_PASSWORD: "test-password",
-      ...overrides,
     });
+  }
+
+  async function bootApp(
+    settings: Settings,
+  ): Promise<{ app: FastifyInstance; lines: Record<string, unknown>[] }> {
+    const lines: Record<string, unknown>[] = [];
+    const app = bootstrapApp({
+      settings,
+      appOptions: {
+        loggerStream: {
+          write(msg: string) {
+            lines.push(JSON.parse(msg) as Record<string, unknown>);
+          },
+        },
+      },
+    });
+    openApps.push(app);
+    await app.ready();
+    return { app, lines };
+  }
+
+  async function closeTrackedApp(app: FastifyInstance): Promise<void> {
+    const idx = openApps.indexOf(app);
+    if (idx !== -1) openApps.splice(idx, 1);
+    await app.close();
   }
 
   it("generates the SSH keypair before buildApp reads it and wires live SSH transport + enforcementPipeline on first boot", async () => {
     const settings = freshSettings();
-    // Precondition: brand-new /data volume with no pre-existing SSH keys.
     expect(existsSync(settings.sshPrivateKeyPath)).toBe(false);
     expect(existsSync(settings.sshPublicKeyPath)).toBe(false);
 
-    const { stream, lines } = collectStream();
-    const app = bootstrapApp({ settings, appOptions: { loggerStream: stream } });
-    openApps.push(app);
-    await app.ready();
+    const { app, lines } = await bootApp(settings);
 
-    // Key pair was generated on disk with restrictive permissions.
-    expect(existsSync(settings.sshPrivateKeyPath)).toBe(true);
-    expect(existsSync(settings.sshPublicKeyPath)).toBe(true);
     expect(statSync(settings.sshPrivateKeyPath).mode & 0o777).toBe(0o600);
     expect(statSync(settings.sshPublicKeyPath).mode & 0o777).toBe(0o644);
 
-    // Crucial ordering invariant: the key already existed BEFORE buildAppServices()
-    // called createPolicyPushTransport(), so the live SSH transport was wired.
     expect(observedTransportBuilds).toHaveLength(1);
     const observed = observedTransportBuilds[0];
     expect(observed?.keyExistedBeforeBuild).toBe(true);
@@ -155,18 +144,14 @@ describe("bootstrapApp first-boot SSH keygen ordering", () => {
     expect(observed?.transport.prober).toBeDefined();
     expect(observed?.transport.adjustTimeToday).toBeDefined();
     expect(observed?.transport.pushPolicyNow).toBeDefined();
-
-    // Enforcement pipeline is also constructed on the very first boot.
     expect(app.enforcementPipeline).not.toBeNull();
 
-    // Structured logs report first-run generation and never emit the keyless fallback warning.
     expect(lines.some((l) => l.msg === "generated server SSH key pair (first run)")).toBe(true);
     expect(
       lines.some((l) => typeof l.msg === "string" && l.msg.includes("SSH private key not found")),
     ).toBe(false);
 
-    // End-to-end HTTP confirmation: live transport routes reach targeting checks
-    // (409 no_linked_clients) instead of failing with 503 transport_unavailable.
+    // Live transport routes reach targeting checks (409) instead of 503 transport_unavailable.
     const cookie = await adminCookie(app);
     const userId = repo.createUser(app.db, { displayName: "Alice" }).id;
 
@@ -192,19 +177,16 @@ describe("bootstrapApp first-boot SSH keygen ordering", () => {
   it("preserves the existing key across restarts and still wires live transport", async () => {
     const settings = freshSettings();
 
-    const firstApp = bootstrapApp({
-      settings,
-      appOptions: { loggerStream: collectStream().stream },
-    });
-    await firstApp.ready();
-    const firstPrivateKey = readFileSync(settings.sshPrivateKeyPath, "utf8");
-    await firstApp.close();
+    const { app: firstApp } = await bootApp(settings);
+    let firstPrivateKey: string;
+    try {
+      firstPrivateKey = readFileSync(settings.sshPrivateKeyPath, "utf8");
+    } finally {
+      await closeTrackedApp(firstApp);
+    }
 
     observedTransportBuilds.length = 0;
-    const { stream, lines } = collectStream();
-    const secondApp = bootstrapApp({ settings, appOptions: { loggerStream: stream } });
-    openApps.push(secondApp);
-    await secondApp.ready();
+    const { app: secondApp, lines } = await bootApp(settings);
 
     expect(readFileSync(settings.sshPrivateKeyPath, "utf8")).toBe(firstPrivateKey);
     expect(observedTransportBuilds[0]?.keyExistedBeforeBuild).toBe(true);
@@ -221,17 +203,12 @@ describe("bootstrapApp first-boot SSH keygen ordering", () => {
       throw new Error("EROFS: read-only file system, mkdir '/data/secrets/ssh'");
     });
 
-    const { stream, lines } = collectStream();
-    const app = bootstrapApp({ settings, appOptions: { loggerStream: stream } });
-    openApps.push(app);
-    await app.ready();
+    const { app, lines } = await bootApp(settings);
 
-    // Server still starts and answers health probes.
     const healthRes = await app.inject({ method: "GET", url: "/healthz" });
     expect(healthRes.statusCode).toBe(200);
     expect(healthRes.json()).toEqual({ status: "ok" });
 
-    // Transport and enforcement pipeline degrade cleanly to the keyless fallback.
     expect(observedTransportBuilds).toHaveLength(1);
     const observed = observedTransportBuilds[0];
     expect(observed?.keyExistedBeforeBuild).toBe(false);
@@ -241,7 +218,6 @@ describe("bootstrapApp first-boot SSH keygen ordering", () => {
     expect(observed?.transport.pushPolicyNow).toBeUndefined();
     expect(app.enforcementPipeline).toBeNull();
 
-    // Keygen error is logged via structured pino error log (level 50).
     const errorLine = lines.find(
       (l) =>
         l.level === 50 && l.msg === "server SSH key bootstrap failed; continuing without a key",
@@ -249,7 +225,6 @@ describe("bootstrapApp first-boot SSH keygen ordering", () => {
     expect(errorLine).toBeDefined();
     expect(errorLine?.err).toBeDefined();
 
-    // Verify-connection surfaces 503 verification_unavailable in the degraded mode.
     const clientToken = "degraded-boot-client-token";
     const clientId = repo.createClient(app.db, {
       hostname: "kid-pc.local",
