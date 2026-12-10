@@ -191,6 +191,58 @@ plan_strict() {
   [[ "$output" == *'"sshUser":"customagent"'* ]]
 }
 
+@test "--ssh-user propagates to provision, key authorization, and auth-failure hints" {
+  export PCT_FAKE_ENROL_RESPONSE='{"clientId":7,"hostname":"h","sshUser":"customagent","bearerToken":"B","sshPublicKey":"ssh-ed25519 AAAAKEY dashboard@pct","supervisedUsers":[]}'
+  export PCT_FAKE_VERIFY_RESPONSE='{"reachable":false,"failureClass":"auth","detail":"auth failed","verifiedAt":"1970-01-01T00:00:00.000Z"}'
+  ok_args --ssh-user customagent
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Provision the customagent service account"* ]]
+  [[ "$output" == *"authorize dashboard ssh key for customagent: ssh-ed25519 AAAAKEY dashboard@pct"* ]]
+  [[ "$output" == *"SSH key is not authorized for customagent"* ]]
+}
+
+@test "--ssh-user rejects root and malformed usernames" {
+  ok_args --ssh-user root
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"invalid --ssh-user"* ]]
+
+  ok_args --ssh-user 'bad"user'
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"invalid --ssh-user"* ]]
+}
+
+@test "--ssh-user propagates PCT_AGENT_USER to provision-agent-user, authorize_key, and self-test (real wiring)" {
+  local rec="${TMP}/ssh-user-rec"
+  local fake_selftest="${TMP}/fake-selftest.sh"
+  cat >"$fake_selftest" <<EOS
+#!/usr/bin/env bash
+echo "SELFTEST=\${PCT_AGENT_USER:-unset}" >>"${rec}"
+EOS
+  chmod +x "$fake_selftest"
+
+  run env -u PCT_DRY_RUN PCT_SELF_TEST="$fake_selftest" REC="$rec" bash -c '
+    source "$1"
+    pct_orch_require_root() { return 0; }
+    pct_orch_require_tools() { return 0; }
+    pct_require_supported_client() { return 0; }
+    pct_orch_check_reachable() { return 0; }
+    pct_orch_resolve_uid() { printf "1001"; }
+    pct_install_baseline_tools() { return 0; }
+    pct_orch_persist_credentials() { return 0; }
+    pct_orch_verify_connection() { return 0; }
+    pct_provision_agent_user() { echo "PROVISION=${PCT_AGENT_USER}" >>"$REC"; }
+    pct_authorize_ssh_key() { echo "AUTHORIZE=${PCT_AGENT_USER}" >>"$REC"; }
+    pct_orch_enrol() {
+      printf '\''{"clientId":7,"hostname":"h","sshUser":"customagent","bearerToken":"B","sshPublicKey":"ssh-ed25519 AAAAKEY d@pct","supervisedUsers":[]}'\''
+    }
+    pct_orch_main --server-url https://dash.lan --enrolment-token TOK --supervised-user alice --ssh-user customagent
+  ' _ "$SCRIPT"
+  [ "$status" -eq 0 ]
+  grep -qxF 'PROVISION=customagent' "$rec"
+  grep -qxF 'AUTHORIZE=customagent' "$rec"
+  grep -qxF 'SELFTEST=customagent' "$rec"
+}
+
 # --- version reporting (#164) ----------------------------------------------
 
 @test "reports the detected agent + component versions in the enrol body (#164)" {
@@ -240,6 +292,46 @@ plan_strict() {
   [[ "$output" != *'rm -rf'* ]]
   # The digit in the tool name must not be mistaken for the version value.
   [[ "$output" != *':"2guardian"'* ]]
+}
+
+disable_non_aw_probes() {
+  export PCT_DPKG_QUERY=pct-no-such-binary
+  export PCT_TIMEKPRA=pct-no-such-binary
+  export PCT_E2GUARDIAN=pct-no-such-binary
+  unset PCT_AWSERVER
+}
+
+@test "detects componentVersions.activitywatch from AW_PREFIX/.pct-aw-version" {
+  mkdir -p "$AW_PREFIX"
+  printf 'v0.13.2\n' >"${AW_PREFIX}/.pct-aw-version"
+  disable_non_aw_probes
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"componentVersions":{"activitywatch":"0.13.2"}'* ]]
+}
+
+@test "detects componentVersions.activitywatch from installed aw-server-rust binary when stamp is absent" {
+  local aw_bin="${AW_PREFIX}/activitywatch/aw-server-rust/aw-server-rust"
+  mkdir -p "$(dirname "$aw_bin")"
+  printf '#!/usr/bin/env bash\necho "aw-server-rust 0.13.2"\n' >"$aw_bin"
+  chmod +x "$aw_bin"
+  disable_non_aw_probes
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"componentVersions":{"activitywatch":"0.13.2"}'* ]]
+}
+
+@test "explicit PCT_AWSERVER overrides AW_PREFIX stamp and binary" {
+  mkdir -p "$AW_PREFIX"
+  printf 'v0.13.2\n' >"${AW_PREFIX}/.pct-aw-version"
+  local aw_stub="${TMP}/aw-server-stub"
+  printf '#!/usr/bin/env bash\necho "aw-server 0.14.0"\n' >"$aw_stub"
+  chmod +x "$aw_stub"
+  disable_non_aw_probes
+  export PCT_AWSERVER="$aw_stub"
+  ok_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"componentVersions":{"activitywatch":"0.14.0"}'* ]]
 }
 
 # --- address reporting (#355) ----------------------------------------------
