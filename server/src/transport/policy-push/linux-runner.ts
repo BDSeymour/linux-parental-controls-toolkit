@@ -50,8 +50,8 @@ export interface PolicyPushClientTarget {
   readonly client: ClientRow;
   /** The supervised Linux account `timekpra` acts on (from the user↔client link). */
   readonly username: string;
-  /** The affected supervised user's id (audit attribution). */
-  readonly userId: number;
+  /** The affected supervised user's id, or `null` when the user row was deleted (audit attribution). */
+  readonly userId: number | null;
   /** The mutation reason that triggered the push (audit attribution). */
   readonly reason: string;
 }
@@ -93,7 +93,7 @@ export function createLinuxPolicyRunner(options: LinuxPolicyRunnerOptions): Plat
     timekpr: PolicyPushClient,
     resolved: ResolvedPolicyPush,
     clientId: number,
-    userId: number,
+    userId: number | null,
   ): Promise<void> {
     if (resolved.perWeekdaySeconds !== null) {
       await timekpr.setTimeLimits(resolved.perWeekdaySeconds);

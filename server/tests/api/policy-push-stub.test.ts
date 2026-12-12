@@ -5,18 +5,25 @@
  * client — that the stub logs in lieu of an SSH/Ansible dispatch.
  */
 import type { InjectOptions } from "fastify";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SESSION_COOKIE } from "../../src/auth/session.js";
 import { loadSettings } from "../../src/config.js";
+import { createClient, createUser, upsertLink } from "../../src/policy/repository.js";
+import {
+  createLinuxPolicyRunner,
+  createPlatformRunnerRegistry,
+  createPolicyPushDispatcher,
+  createPolicyPushExecutor,
+} from "../../src/transport/policy-push/index.js";
 import { PUSH_STUB_COMPONENT, PUSH_STUB_MESSAGE } from "../../src/transport/stub.js";
 import { buildTestApp, type TestApp } from "../helpers/app.js";
+import { testDb } from "../helpers/db.js";
 
-/** Settings with a secret, a seeded admin, and `info` logging (so the stub's
- * `info` lines reach the capture stream). */
-function configuredSettings() {
+/** Settings with a secret, a seeded admin, and configurable log level. */
+function configuredSettings(logLevel: "info" | "silent" = "info") {
   return loadSettings({
-    PCT_LOG_LEVEL: "info",
+    PCT_LOG_LEVEL: logLevel,
     PCT_SECRET_KEY: "push-stub-test-secret",
     PCT_ADMIN_USERNAME: "ben",
     PCT_ADMIN_PASSWORD: "hunter2",
@@ -206,7 +213,12 @@ describe("stub transport push on policy change (#54)", () => {
 
     const pushed = pushLines("user.deleted");
     expect(pushed).toHaveLength(1);
-    expect(pushed[0]).toMatchObject({ clientId, userId, reason: "user.deleted" });
+    expect(pushed[0]).toMatchObject({
+      clientId,
+      userId,
+      reason: "user.deleted",
+      detail: { osUsername: "alice", osUserRef: "1001" },
+    });
   });
 
   it("logs a link.deleted push when a link is removed", async () => {
@@ -426,5 +438,99 @@ describe("stub transport push on policy change (#54)", () => {
     expect(anon.statusCode).toBe(401);
 
     expect(pushLines().length).toBe(before);
+  });
+});
+
+const UNMANAGE_CALLS = [
+  "setTimeLimits:86400,86400,86400,86400,86400,86400,86400",
+  "setTimeLimitWeek:604800",
+  "setTimeLimitMonth:2678400",
+  "setWeeklyAllowedHours:7",
+];
+
+describe("DELETE /api/users/:id live unmanage wiring (#444)", () => {
+  let harness: TestApp;
+  let cookie: string;
+  let calls: { hostname: string; username: string; calls: string[] }[];
+
+  beforeEach(async () => {
+    calls = [];
+    const db = testDb();
+    const registry = createPlatformRunnerRegistry([
+      createLinuxPolicyRunner({
+        buildClient: ({ client, username }) => {
+          const rec = { hostname: client.hostname, username, calls: [] as string[] };
+          calls.push(rec);
+          return {
+            setTimeLimits: async (d) => void rec.calls.push(`setTimeLimits:${d.join(",")}`),
+            setTimeLimitWeek: async (s) => void rec.calls.push(`setTimeLimitWeek:${s}`),
+            setTimeLimitMonth: async (s) => void rec.calls.push(`setTimeLimitMonth:${s}`),
+            setWeeklyAllowedHours: async (w) =>
+              void rec.calls.push(`setWeeklyAllowedHours:${w.size}`),
+          };
+        },
+      }),
+    ]);
+    const executor = createPolicyPushExecutor({ db, registry, defaultTz: "UTC" });
+    harness = buildTestApp({
+      db,
+      appOptions: {
+        settings: configuredSettings("silent"),
+        policyPush: {
+          dispatcher: createPolicyPushDispatcher({
+            db,
+            executor,
+            log: {
+              child: () => ({ info: vi.fn(), error: vi.fn() }),
+            } as unknown as Parameters<typeof createPolicyPushDispatcher>[0]["log"],
+          }),
+          pushPolicyNow: async () => ({ results: [] }),
+          dispose: () => undefined,
+        },
+      },
+    });
+    await harness.app.ready();
+    const login = await harness.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "ben", password: "hunter2" },
+    });
+    cookie = sessionCookie(login);
+  });
+
+  afterEach(async () => {
+    await harness.close();
+  });
+
+  function deleteUser(userId: number) {
+    return harness.app.inject({
+      method: "DELETE",
+      url: `/api/users/${userId}`,
+      headers: { cookie },
+    });
+  }
+
+  it("unmanages every linked client when a user is deleted", async () => {
+    const userId = createUser(harness.db, { displayName: "Alice" }).id;
+    const c1 = createClient(harness.db, { hostname: "mint-01", sshUser: "pct-agent" }).id;
+    const c2 = createClient(harness.db, { hostname: "mint-02", sshUser: "pct-agent" }).id;
+    upsertLink(harness.db, userId, c1, { osUsername: "alice1", osUserRef: "1001" });
+    upsertLink(harness.db, userId, c2, { osUsername: "alice2", osUserRef: "1002" });
+
+    expect((await deleteUser(userId)).statusCode).toBe(204);
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        { hostname: "mint-01", username: "alice1", calls: UNMANAGE_CALLS },
+        { hostname: "mint-02", username: "alice2", calls: UNMANAGE_CALLS },
+      ]),
+    );
+  });
+
+  it("handles deleting a user with zero links cleanly", async () => {
+    const userId = createUser(harness.db, { displayName: "Unlinked" }).id;
+    expect((await deleteUser(userId)).statusCode).toBe(204);
+    await Promise.resolve();
+    expect(calls).toHaveLength(0);
   });
 });

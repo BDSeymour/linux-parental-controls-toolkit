@@ -1,7 +1,7 @@
 # ADR 0012 — Date-specific override composition and the `extend` action
 
 - **Status:** Accepted (2026-08-07)
-- **Issue:** [#142](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/142)
+- **Issue:** [#142](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/142)
 - **Phase:** 13 (additive layer on the Phase 2/4 foundation)
 - **Builds on:** [ADR 0004](0004-schedule-precedence.md) (first-match-wins),
   [ADR 0005](0005-recurrence-and-date-scoping.md) (recurrence + date anchoring),
@@ -74,7 +74,7 @@ moment its window opens, with no materialised rows (ADR 0005 §3).
 first-match resolution: every active `extend` window (whether from a `schedule`
 or an `exception`) is unioned onto the resolved allowed set. An `extend`
 therefore **grants access past a standing `deny`** — the mechanism
-[#364](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/364)
+[#364](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/364)
 needs for Nintendo-style "adjust bedtime as well" same-day extensions.
 
 - This is a strict superset of the prior behaviour: `extend` still permits
@@ -98,7 +98,7 @@ exactly as `weekly-windows.ts` already documents ("date-specific overrides (#142
 … a later, separately-composed layer"). Pushing a date-specific override to a
 client **when its window arrives** (and reverting after) is an offline-queue
 scheduler concern
-([#84](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/84)),
+([#84](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/84)),
 tracked as a follow-up. This ADR scopes exceptions to the per-day
 `effectivePolicy` answer (the display, the `?date=` preview, and that future
 per-day push), not the recurring grid.
