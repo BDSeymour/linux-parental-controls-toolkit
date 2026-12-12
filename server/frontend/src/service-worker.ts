@@ -35,10 +35,10 @@ const CACHE = `pct-app-shell-${version}`;
 // is not a PWA and is left to the network.
 const APP_SHELL = prerendered.filter((path) => path === "/app" || path.startsWith("/app/"));
 
-// Immutable, content-hashed assets plus the static files we want available
-// offline. Stored as a Set for O(1) membership checks in the fetch handler.
+// Immutable assets (`build` + `files`) are served cache-first; `PRECACHE`
+// also includes `APP_SHELL` for offline fallback via `networkFirstShell`.
 const PRECACHE = [...build, ...files, ...APP_SHELL];
-const PRECACHE_PATHS = new Set(PRECACHE);
+const PRECACHE_PATHS = new Set([...build, ...files]);
 
 sw.addEventListener("install", (event) => {
   event.waitUntil(
@@ -69,15 +69,17 @@ sw.addEventListener("fetch", (event) => {
   // Never cache the JSON API — the app must always read live policy/state.
   if (url.pathname === "/api" || url.pathname.startsWith("/api/")) return;
 
-  if (PRECACHE_PATHS.has(url.pathname)) {
-    event.respondWith(cacheFirst(url.pathname, request));
-    return;
-  }
-
+  // Prefer the network for `/app` navigations so updated shells load when online,
+  // falling back to the precached shell only when offline.
   const isAppNavigation =
     request.mode === "navigate" && (url.pathname === "/app" || url.pathname.startsWith("/app/"));
   if (isAppNavigation) {
     event.respondWith(networkFirstShell(request));
+    return;
+  }
+
+  if (PRECACHE_PATHS.has(url.pathname)) {
+    event.respondWith(cacheFirst(url.pathname, request));
     return;
   }
 

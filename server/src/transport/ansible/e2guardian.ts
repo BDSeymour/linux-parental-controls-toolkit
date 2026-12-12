@@ -24,8 +24,9 @@
  */
 import { z } from "zod";
 
-import { getActivity, listClientLinks, listGroupActivities } from "../../policy/repository.js";
+import { listClientLinks } from "../../policy/repository.js";
 import type { PolicyDb } from "../../policy/db.js";
+import { domainsForDenyRule, isAlwaysOnRule } from "../../policy/domain-denies.js";
 import { gatherUserScheduleRules } from "../../policy/group-resolution.js";
 import { MINUTES_PER_DAY } from "../../policy/recurrence.js";
 import { withinEffectiveDateRange } from "../../policy/resolve.js";
@@ -137,23 +138,6 @@ export interface BuildE2guardianPlanOptions {
   at?: Date;
 }
 
-/**
- * A schedule is *always-on* — i.e. it filters at all times, not on a recurring
- * window or a date range — when every reserved recurrence/date-scoping field is
- * null (the degenerate row, ADR 0005). Only always-on denies belong in the
- * static filter group; recurring "no YouTube during homework" windows are
- * handled separately via {@link resolveWindowedDenies} (#216).
- */
-function isAlwaysOn(rule: ScheduleRule): boolean {
-  return (
-    rule.recurrenceDays === null &&
-    rule.recurrenceStartMinute === null &&
-    rule.recurrenceEndMinute === null &&
-    rule.effectiveFrom === null &&
-    rule.effectiveTo === null
-  );
-}
-
 /** Does the rule carry any recurrence field (weekday mask and/or intra-day window)? */
 function hasRecurrence(rule: ScheduleRule): boolean {
   return (
@@ -228,33 +212,6 @@ export function e2guardianTimeTag(
 }
 
 /**
- * Expand one `deny` schedule to the concrete domains it bans. A rule targeting a
- * `domain` Activity contributes that activity's matcher; one targeting a `group`
- * contributes every `domain`-kind member's matcher.
- *
- * `domain_group` activities (named bundles the client expands) are intentionally
- * skipped — resolving a named bundle to concrete domains is owned by the
- * richer-matcher work (#178/#195); this handles concrete `domain` matchers only.
- *
- * The rule comes from {@link gatherUserScheduleRules}, so both the user's own and
- * inherited group denies flow through here (#362) — a group-targeted domain block
- * reaches e2guardian, and a group *recurring* deny reaches the windowed lists.
- */
-function domainsForRule(db: PolicyDb, rule: ScheduleRule): string[] {
-  if (rule.targetId === null) return [];
-  const domains: string[] = [];
-  if (rule.targetKind === "activity") {
-    const activity = getActivity(db, rule.targetId);
-    if (activity?.kind === "domain") domains.push(activity.matcher);
-  } else if (rule.targetKind === "group") {
-    for (const activity of listGroupActivities(db, rule.targetId)) {
-      if (activity.kind === "domain") domains.push(activity.matcher);
-    }
-  }
-  return domains;
-}
-
-/**
  * Should this deny contribute to the *static* banned-site list at instant `at`?
  * Two shapes belong in the always-blocking list:
  *
@@ -267,7 +224,7 @@ function domainsForRule(db: PolicyDb, rule: ScheduleRule): string[] {
  * deny, not a static one — see {@link resolveWindowedDenies}.
  */
 function isActiveStaticDeny(rule: ScheduleRule, at: Date): boolean {
-  if (isAlwaysOn(rule)) return true;
+  if (isAlwaysOnRule(rule)) return true;
   return isDateScoped(rule) && !hasRecurrence(rule) && withinEffectiveDateRange(rule, at);
 }
 
@@ -282,7 +239,7 @@ function resolveBannedSites(db: PolicyDb, userId: number, at: Date): string[] {
   const sites = new Set<string>();
   for (const rule of gatherUserScheduleRules(db, userId)) {
     if (rule.action !== "deny" || !isActiveStaticDeny(rule, at)) continue;
-    for (const domain of domainsForRule(db, rule)) sites.add(domain);
+    for (const domain of domainsForDenyRule(db, rule)) sites.add(domain);
   }
   return [...sites].sort();
 }
@@ -318,7 +275,7 @@ function resolveWindowedDenies(db: PolicyDb, userId: number, at: Date): E2guardi
   const sitesByTag = new Map<string, Set<string>>();
   for (const rule of gatherUserScheduleRules(db, userId)) {
     if (rule.action !== "deny" || !isActiveWindowedDeny(rule, at)) continue;
-    const domains = domainsForRule(db, rule);
+    const domains = domainsForDenyRule(db, rule);
     if (domains.length === 0) continue;
     const tag = e2guardianTimeTag(
       rule.recurrenceDays,

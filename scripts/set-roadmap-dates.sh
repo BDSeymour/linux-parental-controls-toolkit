@@ -3,7 +3,7 @@
 # set-roadmap-dates.sh
 #
 # Assigns "Start date" / "End date" on the GitHub Project
-# (users/BenSeymourODB/projects/2) for the Phase-1 and Phase-2 roadmap
+# (users/BDSeymour/projects/2) for the Phase-1 and Phase-2 roadmap
 # issues, spaced over 2026-06-16 .. 2026-08-08 in dependency order.
 #
 # This exists because the Claude Code GitHub MCP tools cannot edit
@@ -23,7 +23,7 @@ for bin in gh jq; do
   command -v "$bin" >/dev/null 2>&1 || { echo "Required command '$bin' not found on PATH." >&2; exit 1; }
 done
 
-OWNER="BenSeymourODB"
+OWNER="BDSeymour"
 PROJECT_NUMBER=2
 
 # Adjust these if your project's date fields are named differently

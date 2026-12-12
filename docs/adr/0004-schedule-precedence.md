@@ -1,7 +1,7 @@
 # ADR 0004 — Schedule/Exception precedence: first match wins
 
 - **Status:** Accepted (2026-06-16)
-- **Issue:** [#63](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/63)
+- **Issue:** [#63](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/63)
 - **Phase:** 2
 
 ## Context

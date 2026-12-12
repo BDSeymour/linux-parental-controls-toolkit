@@ -124,10 +124,22 @@ plan() { # run the script in dry-run with the given args, capture the plan
   [[ "$output" == *"/e2guardianf1.conf"* ]]
 }
 
-@test "supervised user's written files are chowned back to the user" {
+@test "supervised user's home files are written unprivileged as the user (no root chown -R)" {
   plan --supervised-user alice
   [ "$status" -eq 0 ]
-  [[ "$output" == *"chown -R alice: "*"/.config"* ]]
+  [[ "$output" == *"sudo -u alice write "*"/.config/activitywatch/aw-server-rust/config.toml"* ]]
+  [[ "$output" == *"sudo -u alice write "*"/.config/systemd/user/aw-server.service"* ]]
+  [[ "$output" == *"sudo -u alice write "*"/Desktop/install-aw-browser-extension.md"* ]]
+  [[ "$output" != *"chown -R"* ]]
+}
+
+@test "plans enable --now for aw-server and enable for desktop watchers" {
+  plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"systemctl --user daemon-reload"* ]]
+  [[ "$output" == *"systemctl --user enable --now aw-server.service"* ]]
+  [[ "$output" == *"systemctl --user enable aw-watcher-afk.service"* ]]
+  [[ "$output" == *"systemctl --user enable aw-watcher-window.service"* ]]
 }
 
 @test "configures every supervised user for ActivityWatch and e2guardian" {
@@ -191,6 +203,35 @@ EOS
   # Exactly one restart was issued — for the real change, not for the no-op re-run.
   [ -f "$rec" ]
   [ "$(grep -c 'try-restart timekpr.service' "$rec")" -eq 1 ]
+}
+
+@test "a first ActivityWatch install plans no per-user restart (#347)" {
+  # Fresh AW_PREFIX (no version stamp) is a first install: units are enabled
+  # fresh and start clean on next login, so there is nothing to restart.
+  plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"ActivityWatch upgraded"* ]]
+}
+
+@test "a same-version ActivityWatch re-run plans no restart (#347)" {
+  mkdir -p "$AW_PREFIX"
+  printf '%s\n' "${AW_VERSION:-v0.13.2}" >"${AW_PREFIX}/.pct-aw-version"
+  plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already installed"* ]]
+  [[ "$output" != *"ActivityWatch upgraded"* ]]
+}
+
+@test "an ActivityWatch upgrade plans a best-effort per-user restart (#347)" {
+  mkdir -p "$AW_PREFIX"
+  # An older version was previously installed -> upgrade -> the running units
+  # hold the old binary and must be bounced (best-effort, per reachable user).
+  printf 'v0.13.1\n' >"${AW_PREFIX}/.pct-aw-version"
+  plan --supervised-user alice --supervised-user bob
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"upgrade detected (v0.13.1 -> ${AW_VERSION:-v0.13.2})"* ]]
+  echo "$output" | grep -q 'ActivityWatch upgraded: try-restart the aw-server/aw-watcher-\* --user units for alice (only if their session is reachable)'
+  echo "$output" | grep -q 'ActivityWatch upgraded: try-restart the aw-server/aw-watcher-\* --user units for bob (only if their session is reachable)'
 }
 
 @test "installs the openssh-server package (the dashboard connects over SSH)" {
@@ -314,4 +355,401 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" == *"ActivityWatch units for carol"* ]]
   [[ "$output" == *"ActivityWatch units for dave"* ]]
+}
+
+# --- unprivileged per-user home writes & symlink rejection (#351 parity) ---
+
+setup_sudo_stub() {
+  SUDO_LOG="${TMP}/sudo.log"
+  SUDO_STUB="${TMP}/sudo"
+  cat >"$SUDO_STUB" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${SUDO_LOG}"
+[ "\$1" = "-u" ] && shift 2
+[ "\$1" = "--" ] && shift
+exec "\$@"
+EOS
+  chmod +x "$SUDO_STUB"
+}
+
+bind_unix_socket() {
+  command -v python3 >/dev/null 2>&1 || skip "python3 needed to bind a UNIX domain socket"
+  mkdir -p "$(dirname "$1")"
+  python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$1"
+}
+
+run_enable_units() {
+  local home="$1" run_dir="$2" systemctl_stub="${3:-}"
+  local loginctl_stub="${TMP}/loginctl"
+  printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n' "${TMP}/loginctl.log" >"$loginctl_stub"
+  chmod +x "$loginctl_stub"
+  run env -u PCT_DRY_RUN \
+    PCT_SUDO="$SUDO_STUB" \
+    PCT_LOGINCTL="$loginctl_stub" \
+    PCT_SYSTEMCTL="${systemctl_stub:-systemctl}" \
+    PCT_RUN_USER_DIR="$run_dir" \
+    PCT_USER_BUS_WAIT_ATTEMPTS=0 \
+    bash -c 'source "$1"; pct_aw_enable_user_units alice "$2" 1001' _ "$SCRIPT" "$home"
+}
+
+@test "per-user home writes drop privileges via sudo -u and write expected files (real)" {
+  local home="${TMP}/home/alice" src="${TMP}/timekpr-client.desktop"
+  mkdir -p "$home"
+  setup_sudo_stub
+  printf '[Desktop Entry]\nExec=timekprc --indicator\nHidden=true\n' >"$src"
+
+  run env -u PCT_DRY_RUN PCT_SUDO="$SUDO_STUB" bash -c '
+    source "$1"
+    pct_aw_server_config "$2" alice
+    pct_aw_unit "$2" "aw-server" "/opt/aw/aw-server-rust" "AW server" alice
+    pct_timekpr_write_user_autostart "$3" "$2/.config/autostart/timekpr-client.desktop" alice "$2"
+  ' _ "$SCRIPT" "$home" "$src"
+  [ "$status" -eq 0 ]
+  [ -f "${home}/.config/activitywatch/aw-server-rust/config.toml" ]
+  [ -f "${home}/.config/systemd/user/aw-server.service" ]
+  [ -f "${home}/.config/autostart/timekpr-client.desktop" ]
+  [ "$(grep -c '^-u alice ' "$SUDO_LOG")" -eq 3 ]
+}
+
+@test "rejects a child-planted leaf symlink without touching the symlink target (real)" {
+  local home="${TMP}/home/alice" victim="${TMP}/root-owned-victim"
+  printf 'ORIGINAL\n' >"$victim"
+  mkdir -p "${home}/.config/activitywatch/aw-server-rust"
+  ln -s "$victim" "${home}/.config/activitywatch/aw-server-rust/config.toml"
+  setup_sudo_stub
+
+  run env -u PCT_DRY_RUN PCT_SUDO="$SUDO_STUB" bash -c \
+    'source "$1"; pct_aw_server_config "$2" alice' _ "$SCRIPT" "$home"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"refusing to follow symlink"* ]]
+  [ "$(cat "$victim")" = "ORIGINAL" ]
+}
+
+@test "rejects a child-planted intermediate directory symlink even with trailing slash on home (real)" {
+  local home="${TMP}/home/alice" outside="${TMP}/outside-etc"
+  mkdir -p "${home}/.config" "$outside"
+  ln -s "$outside" "${home}/.config/systemd"
+  setup_sudo_stub
+
+  # Trailing slash on $home exercises LOGIC-3 base normalization.
+  run env -u PCT_DRY_RUN PCT_SUDO="$SUDO_STUB" bash -c \
+    'source "$1"; pct_write_user_file alice "$2/.config/systemd/user/aw-server.service" "$2/" <<<"x"' _ "$SCRIPT" "$home"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"refusing to follow symlink"* ]]
+  [ ! -e "${outside}/user/aw-server.service" ]
+}
+
+@test "fails loudly when a pre-existing directory occupies a target file path (real)" {
+  local home="${TMP}/home/alice"
+  mkdir -p "${home}/.config/activitywatch/aw-server-rust/config.toml"
+  setup_sudo_stub
+
+  run env -u PCT_DRY_RUN PCT_SUDO="$SUDO_STUB" bash -c \
+    'source "$1"; pct_aw_server_config "$2" alice' _ "$SCRIPT" "$home"
+  [ "$status" -ne 0 ]
+}
+
+@test "autostart writer rejects a symlinked ~/.config/autostart directory (real)" {
+  local home="${TMP}/home/alice" outside="${TMP}/outside-autostart" src="${TMP}/timekpr-client.desktop"
+  mkdir -p "${home}/.config" "$outside"
+  ln -s "$outside" "${home}/.config/autostart"
+  printf '[Desktop Entry]\nExec=timekprc --indicator\n' >"$src"
+  setup_sudo_stub
+
+  run env -u PCT_DRY_RUN PCT_SUDO="$SUDO_STUB" bash -c \
+    'source "$1"; pct_timekpr_write_user_autostart "$3" "$2/.config/autostart/timekpr-client.desktop" alice "$2"' \
+    _ "$SCRIPT" "$home" "$src"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"refusing to follow symlink"* ]]
+  [ ! -e "${outside}/timekpr-client.desktop" ]
+}
+
+# --- ActivityWatch systemd --user bus vs fresh-install fallback ------------
+
+@test "pct_aw_enable_user_units starts aw-server when user systemd bus exists (real)" {
+  local home="${TMP}/home/alice" run_dir="${TMP}/run-user"
+  mkdir -p "$home"
+  bind_unix_socket "${run_dir}/1001/bus"
+  setup_sudo_stub
+  local systemctl_log="${TMP}/systemctl.log" systemctl_stub="${TMP}/systemctl"
+  printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n' "$systemctl_log" >"$systemctl_stub"
+  chmod +x "$systemctl_stub"
+
+  run_enable_units "$home" "$run_dir" "$systemctl_stub"
+  [ "$status" -eq 0 ]
+  grep -qxF 'enable-linger alice' "${TMP}/loginctl.log"
+  grep -qF "XDG_RUNTIME_DIR=${run_dir}/1001" "$SUDO_LOG"
+  grep -qF "DBUS_SESSION_BUS_ADDRESS=unix:path=${run_dir}/1001/bus" "$SUDO_LOG"
+  grep -qxF -- '--user daemon-reload' "$systemctl_log"
+  grep -qxF -- '--user enable --now aw-server.service' "$systemctl_log"
+  grep -qxF -- '--user enable aw-watcher-afk.service' "$systemctl_log"
+  grep -qxF -- '--user enable aw-watcher-window.service' "$systemctl_log"
+}
+
+@test "pct_aw_enable_user_units creates enable symlinks via sudo -u when no user bus exists (real)" {
+  local home="${TMP}/home/alice" run_dir="${TMP}/run-user"
+  mkdir -p "$home" "$run_dir"
+  setup_sudo_stub
+
+  run_enable_units "$home" "$run_dir"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no active systemd --user bus"* ]]
+  [ "$(grep -c '^-u alice ' "$SUDO_LOG")" -eq 3 ]
+  [ "$(readlink "${home}/.config/systemd/user/default.target.wants/aw-server.service")" = "../aw-server.service" ]
+  [ -L "${home}/.config/systemd/user/default.target.wants/aw-watcher-afk.service" ]
+  [ -L "${home}/.config/systemd/user/default.target.wants/aw-watcher-window.service" ]
+}
+
+@test "pct_aw_enable_user_units falls back to symlinks if systemctl --user fails (real)" {
+  local home="${TMP}/home/alice" run_dir="${TMP}/run-user"
+  mkdir -p "$home"
+  bind_unix_socket "${run_dir}/1001/bus"
+  setup_sudo_stub
+  local systemctl_stub="${TMP}/systemctl"
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$systemctl_stub"
+  chmod +x "$systemctl_stub"
+
+  run_enable_units "$home" "$run_dir" "$systemctl_stub"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"did not answer"* ]]
+  [ -L "${home}/.config/systemd/user/default.target.wants/aw-server.service" ]
+  [ -L "${home}/.config/systemd/user/default.target.wants/aw-watcher-afk.service" ]
+  [ -L "${home}/.config/systemd/user/default.target.wants/aw-watcher-window.service" ]
+}
+
+run_aw_restart() {
+  local run_dir="$1" systemctl_stub="$2"
+  run env -u PCT_DRY_RUN \
+    PCT_SUDO="${SUDO_STUB:-sudo}" \
+    PCT_SYSTEMCTL="$systemctl_stub" \
+    PCT_RUN_USER_DIR="$run_dir" \
+    bash -c 'source "$1"; pct_aw_restart_user_units alice 4242' _ "$SCRIPT"
+}
+
+@test "aw per-user restart is a clean no-op when the --user bus is unreachable (real)" {
+  local rec="${TMP}/user-systemctl-calls" stub="${TMP}/user-systemctl"
+  printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n' "$rec" >"$stub"
+  chmod +x "$stub"
+  # Runtime dir exists without a `bus` socket -> still skips cleanly.
+  mkdir -p "${TMP}/run/4242"
+  run_aw_restart "${TMP}/run" "$stub"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"systemd --user bus is absent"* ]]
+  [ ! -f "$rec" ]
+}
+
+@test "aw per-user restart bounces each --user unit when the session is reachable (real)" {
+  local rec="${TMP}/user-systemctl-calls" stub="${TMP}/user-systemctl"
+  printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n' "$rec" >"$stub"
+  chmod +x "$stub"
+  bind_unix_socket "${TMP}/run/4242/bus"
+  setup_sudo_stub
+  run_aw_restart "${TMP}/run" "$stub"
+  [ "$status" -eq 0 ]
+  grep -qF -- "-u alice env XDG_RUNTIME_DIR=${TMP}/run/4242 DBUS_SESSION_BUS_ADDRESS=unix:path=${TMP}/run/4242/bus " "$SUDO_LOG"
+  [ "$(grep -c 'try-restart aw-server.service' "$rec")" -eq 1 ]
+  [ "$(grep -c 'try-restart aw-watcher-afk.service' "$rec")" -eq 1 ]
+  [ "$(grep -c 'try-restart aw-watcher-window.service' "$rec")" -eq 1 ]
+}
+
+@test "aw per-user restart is best-effort: one unit failing does not abort (real)" {
+  local rec="${TMP}/user-systemctl-calls" stub="${TMP}/user-systemctl"
+  cat >"$stub" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >>"${rec}"
+if [[ "\$*" == *aw-server.service* ]]; then exit 1; fi
+EOS
+  chmod +x "$stub"
+  bind_unix_socket "${TMP}/run/4242/bus"
+  setup_sudo_stub
+  run_aw_restart "${TMP}/run" "$stub"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"could not restart"*"aw-server.service; it will pick up the ActivityWatch upgrade"* ]]
+  [ "$(grep -c 'try-restart aw-server.service' "$rec")" -eq 1 ]
+  [ "$(grep -c 'try-restart aw-watcher-afk.service' "$rec")" -eq 1 ]
+  [ "$(grep -c 'try-restart aw-watcher-window.service' "$rec")" -eq 1 ]
+}
+
+# --- server-hosted timekpr-next mirror (#394) -------------------------------
+
+@test "mirror path downloads manifest + .deb and skips Launchpad PPA (dry-run)" {
+  PCT_TIMEKPR_USE_PPA=1 plan --supervised-user alice --timekpr-mirror-url https://dash.lan/apt/timekpr
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"https://dash.lan/apt/timekpr/manifest.json"* ]]
+  [[ "$output" == *"skipping Launchpad PPA"* ]]
+  [[ "$output" != *"Adding Timekpr-nExT PPA"* ]]
+  [[ "$output" == *"https://dash.lan/apt/timekpr/timekpr-next_0.5.5_all.deb"* ]]
+  [[ "$output" == *"apt-get install -y --no-install-recommends"*"/timekpr-next_0.5.5_all.deb"* ]]
+}
+
+@test "mirror path supports timekpr-next-beta channel from manifest (dry-run)" {
+  PCT_FAKE_MIRROR_MANIFEST='{"package":"timekpr-next-beta","version":"0.6.0~beta1","filename":"timekpr-next-beta_0.6.0~beta1_all.deb"}' \
+    PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr \
+    plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"timekpr-next-beta 0.6.0~beta1"* ]]
+  [[ "$output" == *"timekpr-next-beta_0.6.0~beta1_all.deb"* ]]
+}
+
+@test "mirror falls back cleanly to distro/PPA on 404/503 or explicit opt-out" {
+  PCT_FAKE_MIRROR_MANIFEST=404 PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr \
+    plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"falling back to distro/PPA"* ]]
+  [[ "$output" == *"Installing timekpr-next from the distribution repositories"* ]]
+
+  PCT_FAKE_MIRROR_MANIFEST=503 PCT_TIMEKPR_USE_PPA=1 PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr \
+    plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Adding Timekpr-nExT PPA"* ]]
+
+  PCT_TIMEKPR_MIRROR_URL=none plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"mirror disabled"* ]]
+  [[ "$output" == *"Installing timekpr-next from the distribution repositories"* ]]
+}
+
+@test "rejects unsafe mirror URLs, traversal filenames, bad packages, and bad sha256" {
+  local bad_url
+  for bad_url in 'file:///etc/passwd' 'https://dash.lan/apt?x=1' 'https://user@dash.lan/apt'; do
+    PCT_TIMEKPR_MIRROR_URL="$bad_url" plan --supervised-user alice
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"invalid timekpr mirror URL"* ]]
+  done
+
+  local pair manifest expected
+  for pair in \
+    '{"package":"timekpr-next","version":"0.5.5","filename":"../evil.deb"}|unsafe filename' \
+    '{"package":"timekpr-next","version":"0.5.5","filename":"other_0.5.5_all.deb"}|unsafe filename' \
+    '{"package":"evilpkg","version":"1.0","filename":"evilpkg_1.0_all.deb"}|invalid package' \
+    '{"package":"timekpr-next","version":"0.5.5","filename":"timekpr-next_0.5.5_all.deb","sha256":"bad"}|invalid sha256'; do
+    manifest="${pair%%|*}"
+    expected="${pair#*|}"
+    PCT_FAKE_MIRROR_MANIFEST="$manifest" PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr \
+      plan --supervised-user alice
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"$expected"* ]]
+  done
+}
+
+@test "implicit probe falls back cleanly on non-JSON 200 (reverse-proxy HTML)" {
+  PCT_FAKE_MIRROR_MANIFEST='<html>login</html>' PCT_TIMEKPR_MIRROR_PROBE_URL=https://dash.lan/apt/timekpr \
+    plan --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"falling back to distro/PPA"* ]]
+  [[ "$output" == *"Installing timekpr-next from the distribution repositories"* ]]
+}
+
+@test "real-run mirror probes manifest, downloads to private mktemp dir, and installs .deb" {
+  local payload="${TMP}/payload.deb"
+  printf '!<arch>\nfake-deb-bytes' >"$payload"
+  local sha
+  sha="$(sha256sum "$payload" | cut -d' ' -f1)"
+
+  local curl_stub="${TMP}/curl" apt_stub="${TMP}/apt" dpkg_stub="${TMP}/dpkg" apt_log="${TMP}/apt.log"
+  cat >"$curl_stub" <<EOS
+#!/usr/bin/env bash
+out="" url="\${@: -1}" prev=""
+for a in "\$@"; do [ "\$prev" = "--output" ] && out="\$a"; prev="\$a"; done
+case "\$url" in
+  */manifest.json)
+    printf '{"package":"timekpr-next","version":"0.5.5","filename":"timekpr-next_0.5.5_all.deb"}' >"\$out"
+    printf '200' ;;
+  */timekpr-next_0.5.5_all.deb)
+    cp "${payload}" "\$out" ;;
+  *) exit 22 ;;
+esac
+EOS
+  cat >"$apt_stub" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >>"${apt_log}"
+for a in "\$@"; do
+  if [[ "\$a" == *.deb ]]; then
+    [ -f "\$a" ] || exit 1
+    echo "DIR_MODE=\$(stat -c '%a' "\$(dirname "\$a")")" >>"${apt_log}"
+  fi
+done
+EOS
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$dpkg_stub"
+  chmod +x "$curl_stub" "$apt_stub" "$dpkg_stub"
+
+  # 1. #438 shipped manifest (no sha256 field) via pct_baseline_install_packages -> skips distro timekpr-next.
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_APT_GET="$apt_stub" PCT_DPKG_QUERY="$dpkg_stub" \
+    PCT_DPKG_DEB=true PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr bash -c '
+      source "$1"
+      pct_baseline_probe_timekpr_mirror
+      [ "$PCT_TIMEKPR_MIRROR_ACTIVE" = "1" ]
+      pct_baseline_install_packages
+    ' _ "$SCRIPT"
+  [ "$status" -eq 0 ]
+  grep -q 'install -y --no-install-recommends .*/timekpr-next_0.5.5_all.deb' "$apt_log"
+  grep -qx 'DIR_MODE=700' "$apt_log"
+  ! grep -q 'install -y --no-install-recommends timekpr-next ' "$apt_log"
+  grep -q 'install -y --no-install-recommends e2guardian ' "$apt_log"
+
+  # 2. Mismatched sha256 aborts before apt-get install.
+  : >"$apt_log"
+  local bad_sha="0000000000000000000000000000000000000000000000000000000000000000"
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_APT_GET="$apt_stub" PCT_DPKG_QUERY="$dpkg_stub" bash -c '
+    source "$1"
+    pct_baseline_install_timekpr_deb https://dash.lan/apt/timekpr timekpr-next 0.5.5 timekpr-next_0.5.5_all.deb "$2"
+  ' _ "$SCRIPT" "$bad_sha"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"SHA-256 verification failed"* ]]
+  [ ! -s "$apt_log" ]
+
+  # 3. Corrupt / non-deb payload without sha256 aborts before apt-get install.
+  printf '<html>error</html>' >"$payload"
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_APT_GET="$apt_stub" PCT_DPKG_QUERY="$dpkg_stub" \
+    PCT_DPKG_DEB=true bash -c '
+      source "$1"
+      pct_baseline_install_timekpr_deb https://dash.lan/apt/timekpr timekpr-next 0.5.5 timekpr-next_0.5.5_all.deb
+    ' _ "$SCRIPT"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not a valid Debian package"* ]]
+  [ ! -s "$apt_log" ]
+
+  # 4. Matching sha256 succeeds.
+  printf '!<arch>\nfake-deb-bytes' >"$payload"
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_APT_GET="$apt_stub" PCT_DPKG_QUERY="$dpkg_stub" bash -c '
+    source "$1"
+    pct_baseline_install_timekpr_deb https://dash.lan/apt/timekpr timekpr-next 0.5.5 timekpr-next_0.5.5_all.deb "$2"
+  ' _ "$SCRIPT" "$sha"
+  [ "$status" -eq 0 ]
+}
+
+@test "real-run mirror skips download when matching version is already installed" {
+  local curl_stub="${TMP}/curl-unused" dpkg_stub="${TMP}/dpkg-installed"
+  printf '#!/usr/bin/env bash\necho "SHOULD_NOT_DOWNLOAD"\nexit 99\n' >"$curl_stub"
+  printf '#!/usr/bin/env bash\nprintf "install ok installed\\t0.5.5"\n' >"$dpkg_stub"
+  chmod +x "$curl_stub" "$dpkg_stub"
+
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_DPKG_QUERY="$dpkg_stub" bash -c '
+    source "$1"
+    pct_baseline_install_timekpr_deb https://dash.lan/apt/timekpr timekpr-next 0.5.5 timekpr-next_0.5.5_all.deb
+  ' _ "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"timekpr-next 0.5.5 already installed"* ]]
+  [[ "$output" != *"SHOULD_NOT_DOWNLOAD"* ]]
+}
+
+@test "real-run mirror 404 falls back without activating mirror" {
+  local curl_stub="${TMP}/curl-404"
+  cat >"$curl_stub" <<'EOS'
+#!/usr/bin/env bash
+out="" prev=""
+for a in "$@"; do [ "$prev" = "--output" ] && out="$a"; prev="$a"; done
+printf '{"error":"no timekpr package is cached yet"}' >"$out"
+printf '404'
+EOS
+  chmod +x "$curl_stub"
+
+  run env -u PCT_DRY_RUN PCT_CURL="$curl_stub" PCT_TIMEKPR_MIRROR_URL=https://dash.lan/apt/timekpr bash -c '
+    source "$1"
+    pct_baseline_probe_timekpr_mirror
+    echo "ACTIVE=${PCT_TIMEKPR_MIRROR_ACTIVE}"
+  ' _ "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ACTIVE=0"* ]]
+  [[ "$output" == *"falling back to distro/PPA"* ]]
 }

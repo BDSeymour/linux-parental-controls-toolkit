@@ -1,10 +1,10 @@
 # ADR 0013 — Weekday-varying budgets: nullable recurrence mask, within-slot resolution
 
 - **Status:** Accepted (2026-08-07)
-- **Issue:** [#141](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/141)
-  (extends the effective-policy resolver [#143](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/143);
-  builds on the column-reservation decision ADR 0005 / [#146](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/146);
-  composes with group budgets ADR 0008 / [#134](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/134))
+- **Issue:** [#141](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/141)
+  (extends the effective-policy resolver [#143](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/143);
+  builds on the column-reservation decision ADR 0005 / [#146](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/146);
+  composes with group budgets ADR 0008 / [#134](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/134))
 - **Phase:** 13
 
 > **Numbering note.** This decision was first drafted as ADR 0012, but the
