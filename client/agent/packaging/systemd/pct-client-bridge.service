@@ -1,0 +1,23 @@
+[Unit]
+Description=Parental Controls Toolkit client bridge (dashboard event stream)
+Documentation=https://github.com/BenSeymourODB/linux-parental-controls-toolkit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pct-agent
+Group=pct-agent
+Environment=PCT_BRIDGE_AGENT_VERSION=@VERSION@
+EnvironmentFile=/etc/default/pct-client-bridge
+# /run/pct is managed by tmpfiles.d (not RuntimeDirectory=) so per-user sockets
+# survive bridge restarts; dispatch.ts leaves dir creation to packaging.
+ExecStart=/usr/lib/pct-client/node/bin/node /usr/lib/pct-client/dist/main.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
