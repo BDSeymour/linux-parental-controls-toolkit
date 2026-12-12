@@ -31,7 +31,7 @@ Open [`index.html`](index.html) for the gallery.
 | **Client** (supervised desktop) | [`client/dashboard.html`](client/dashboard.html) | **NEW** — the "My Time" desktop dashboard (see below) | new phase · [#61] |
 | | [`client/notifications.html`](client/notifications.html) | Every toast / grace-countdown / lock / grant / offline state | Phase 8b · [`docs/client-notifications.md`](../docs/client-notifications.md) |
 
-[#53]: https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/53
+[#53]: https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/53
 
 ## Design principles carried through every surface
 
@@ -115,7 +115,7 @@ interrupted — and without having to ask a parent.
 ## Roadmap / issue follow-ups (filed)
 
 These mock-ups surfaced work that is now tracked as issues against the
-[roadmap project](https://github.com/users/BenSeymourODB/projects/2):
+[roadmap project](https://github.com/users/BDSeymour/projects/2):
 
 - **[#61] — New phase: supervised-user "My Time" dashboard.** Decide the
   delivery vehicle (PWA-reuse vs. agent-hosted), then build the read-only
@@ -132,11 +132,11 @@ These mock-ups surfaced work that is now tracked as issues against the
 - **[#65] — Parent low-time push notifications** (Phase 9): the alert banner in
   `app/parent-home.html` is the UI for the Web Push item already in the roadmap.
 
-[#61]: https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/61
-[#62]: https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/62
-[#63]: https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/63
-[#64]: https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/64
-[#65]: https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/65
+[#61]: https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/61
+[#62]: https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/62
+[#63]: https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/63
+[#64]: https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/64
+[#65]: https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/65
 
 ## Conventions used in these files
 

@@ -1,7 +1,7 @@
 # ADR 0002 — Client "My Time" dashboard: data model and rendering shell
 
 - **Status:** Accepted (2026-06-16)
-- **Issue:** [#61](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/61)
+- **Issue:** [#61](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/61)
 - **Phase:** new phase (sequenced after Phase 9); depends on Phase 5
   (usage data), Phase 8b (`pct-client-agent` + cached budget), and Phase 9
   (the `/app` child-status Svelte view it reuses)
@@ -9,7 +9,7 @@
 ## Context
 
 The supervised-user client dashboard ("My Time", proposed in
-[#61](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/61)
+[#61](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/61)
 and mocked up under [`design/client/`](../../design/client/dashboard.html))
 is a read-only desktop surface a child can open any time to see how much
 time they have left, what they've used, what's coming up, and what rewards
@@ -77,7 +77,7 @@ for the `/app` PWA when accessed from a phone.)
 ### 3. Rendering shell — Tier 0 now, Tauri v2 as the upgrade path
 
 A staged choice, recorded after the survey in
-[#61 (research comment)](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/61#issuecomment-4722719125):
+[#61 (research comment)](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/61#issuecomment-4722719125):
 
 - **MVP (Tier 0): the installed browser in app mode.** A `.desktop`
   launcher opens the user's installed browser against the agent's localhost
