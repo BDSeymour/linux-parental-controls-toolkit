@@ -1,0 +1,17 @@
+[Unit]
+Description=Parental Controls Toolkit per-user agent (notifications, cadence)
+Documentation=https://github.com/BenSeymourODB/linux-parental-controls-toolkit
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# Socket path is uid-derived (%U); optional env file holds policy User.id overrides.
+Environment=PCT_AGENT_SOCKET=/run/pct/%U.sock
+EnvironmentFile=-%h/.config/pct-client/agent.env
+ExecStart=/usr/lib/pct-client/node/bin/node /usr/lib/pct-client/dist/agent/main.js
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
