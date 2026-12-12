@@ -249,13 +249,13 @@ expiry, lock + grant-unlock on overall-screen-time expiry.
   capability-gated `session.locked` / `session.unlocked` client→server
   frames, reconciliation bounds, and the `pause_on_lock` policy knob — is
   decided in
-  [`docs/adr/0015-pause-on-lock.md`](adr/0015-pause-on-lock.md); epic
-  [#313](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/313)
+  [`docs/adr/0017-pause-on-lock.md`](adr/0017-pause-on-lock.md); epic
+  [#313](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/313)
   implements it across Phase 8b (client agent + event stream), with one
   Phase-4 Timekpr piece
-  ([#318](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/318))
+  ([#318](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/318))
   and one Phase-9 UI piece
-  ([#320](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/320)).
+  ([#320](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/320)).
 
 ## Phase 8c — Lockout / grant-unlock flow
 

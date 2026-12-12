@@ -1,17 +1,17 @@
-# ADR 0015 — Pause-on-lock: model & authority
+# ADR 0017 — Pause-on-lock: model & authority
 
 - **Status:** Accepted (2026-08-24) — decision only; implementation lands across
   the sibling sub-issues of the epic.
-- **Issue:** [#314](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/314)
-  (epic [#313](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/313))
+- **Issue:** [#314](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/314)
+  (epic [#313](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/313))
 - **Phase:** 8b (client agent + event stream), with one Phase-4 Timekpr piece
-  ([#318](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/318))
+  ([#318](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/318))
   and one Phase-9 UI piece
-  ([#320](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/320)).
+  ([#320](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/320)).
 
 ## Context
 
-The pause-on-lock epic ([#313](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/313))
+The pause-on-lock epic ([#313](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/313))
 gives the supervised user a **one-step "I'm taking a break" lever**: locking the
 screen pauses their screen-time budget, unlocking resumes it. Kids want every
 granted minute, and a deliberate lock is the discoverable, no-UI way to stop the
@@ -73,7 +73,7 @@ respect rather than assume away:
   `graceSeconds` and de-dups via a `#pending` set that is cleared *only when the
   timer fires*; `schedule` returns `void`, so a pending grace force-close cannot
   currently be aborted or suspended. (This same gap is already noted by
-  [#292](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/292)
+  [#292](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/292)
   Part 2, which needs a cancel handle to abort a force-close when a grant tops
   the budget back up.)
 - **No Timekpr "pause the clock" lever is wrapped.** `server/src/transport/
@@ -102,7 +102,7 @@ respect rather than assume away:
 The overall budget is Timekpr's at logind level, and this ADR keeps it that way.
 Pausing it on lock is realised through **Timekpr-nExT's own inactivity
 handling** — a new thin `--settrackinactive <user> false` command builder
-(the work of [#318](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/318),
+(the work of [#318](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/318),
 alongside the existing wrappers in `server/src/transport/timekpr/commands.ts`),
 pushed for users who have `pause_on_lock` enabled — so logind-level idle/locked
 time stops accruing against the overall budget at the source that owns the
@@ -140,7 +140,7 @@ rather than silently running both.
 
 The server records each explicit lock as a **pause interval**
 `[lockedAt, unlockedAt]` in a pause ledger (the work of
-[#317](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/317)),
+[#317](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/317)),
 and per-activity consumption **excludes** the overlap of those intervals —
 deterministically and immediately, without waiting for AFK's ~180 s timeout.
 
@@ -166,7 +166,7 @@ deterministically and immediately, without waiting for AFK's ~180 s timeout.
 
 Define **`session.locked` / `session.unlocked`** as the client→server frames
 (matching sub-issue
-[#316](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/316)),
+[#316](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/316)),
 carrying:
 
 - `userId` — the supervised `User` the lock belongs to.
@@ -254,7 +254,7 @@ While a user is paused:
   **resumes the remaining grace on unlock**, so an app is never force-closed
   while the user is deliberately away mid-save. The trigger has no cancel/suspend
   handle today; this reuses the **same cancel handle
-  [#292](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/292)
+  [#292](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/292)
   Part 2 must add** for grant top-ups — the two features converge on one
   mechanism rather than each bolting on its own. (A lock does *not* cancel the
   force-close outright: the budget is still exhausted, so on resume the remaining
@@ -263,12 +263,12 @@ While a user is paused:
   `DEFAULT_WARNING_MINUTES = [15,10,5,4,3,2,1]` in
   `server/src/policy/notification.ts`) — the cadence is computed and emitted
   **client-side** by `pct-client-agent`
-  ([#319](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/319)),
+  ([#319](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/319)),
   which freezes it locally while paused. Server-side there is nothing to freeze:
   because paused time is not charged (decision 2), remaining time stops
   decreasing, so the agent's locally-computed countdown naturally holds.
 - **Parent low-time push** (
-  [#65](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/65))
+  [#65](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/65))
   — not built yet (doc-only, a Phase-9 `/app` feature). Forward note: when built
   it must treat a paused budget as *not* "running low" — a break is not an
   imminent time-out and must not fire a "5 minutes left" push at the parent.
@@ -277,9 +277,9 @@ While a user is paused:
   auto-resume the session; it simply means more remaining time once the user
   unlocks.
 - **Coexistence with the involuntary lockout marker** (
-  [#107](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/107)
+  [#107](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/107)
   /
-  [#108](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/108))
+  [#108](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/108))
   — voluntary pause is the *inverse* of `locked_out`. A pause must **never** set
   or clear the `locked_out` marker. If a user is already locked out (overall
   budget exhausted), a voluntary lock is a budget no-op (nothing left to burn),
@@ -315,7 +315,7 @@ provided so the admin sets them once rather than per user.
   **zero** `eventProtocol` bumps and does not consume the two-major
   compatibility window ([ADR 0007](0007-event-stream-version-compatibility.md)).
 - **A shared cancel handle for the force-close trigger.** Decisions 5 and
-  [#292](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/292)
+  [#292](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/292)
   now have a single, agreed reason to add a cancel/suspend handle to
   `ForceCloseTrigger` — it should be built once, to serve both.
 - **Safe failure direction.** Every unreconciled edge (lost unlock, bridge drop,

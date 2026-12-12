@@ -324,8 +324,8 @@ of normal policy distribution:
   authority — how the overall clock and the per-activity path each pause,
   how the countdown/cadence freeze while paused, and the `pause_on_lock`
   policy knob — is decided in
-  [`docs/adr/0015-pause-on-lock.md`](adr/0015-pause-on-lock.md) (epic
-  [#313](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/313)),
+  [`docs/adr/0017-pause-on-lock.md`](adr/0017-pause-on-lock.md) (epic
+  [#313](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/313)),
   not here.
 - Push notifications to the *parent*'s phone when a child's budget
   is running low. That's a feature of the `/app` PWA, covered in
