@@ -1,0 +1,18 @@
+#!/bin/sh
+# prerm for pct-client (#106). Stop and disable the system bridge on removal.
+set -eu
+
+case "$1" in
+remove | deconfigure)
+	if [ -d /run/systemd/system ]; then
+		systemctl disable --now pct-client-bridge.service || true
+	fi
+	;;
+upgrade | failed-upgrade) ;;
+*)
+	echo "prerm called with unknown argument \`$1'" >&2
+	exit 1
+	;;
+esac
+
+exit 0
