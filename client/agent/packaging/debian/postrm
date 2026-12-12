@@ -1,9 +1,7 @@
 #!/bin/sh
-# postrm for pct-client (#106). On purge, remove the local config conffile and
-# reload systemd so the removed unit is forgotten. The pct-agent account and its
-# home (/home/pct-agent) are left in place: they hold the server's SSH key and
-# are shared with the installer-provisioned orchestration user (#78).
-set -e
+# postrm for pct-client (#106). On purge, remove the conffile and reload systemd;
+# leave pct-agent and /home/pct-agent intact (shared with SSH provisioning, #78).
+set -eu
 
 case "$1" in
 purge)

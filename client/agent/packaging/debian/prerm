@@ -1,8 +1,6 @@
 #!/bin/sh
-# prerm for pct-client (#106). Stop + disable the system bridge on removal.
-# The per-user agent units are systemd --user and were enabled by the installer
-# per supervised uid; they are torn down with the user session, not here.
-set -e
+# prerm for pct-client (#106). Stop and disable the system bridge on removal.
+set -eu
 
 case "$1" in
 remove | deconfigure)

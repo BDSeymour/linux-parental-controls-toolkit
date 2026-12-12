@@ -1,47 +1,15 @@
 #!/usr/bin/env bash
-#
-# build-deb.sh — build the pct-client Debian package (#106).
-#
-# What it produces
-# ----------------
-# A single `.deb` that installs the two supervised-client daemons and a Node.js
-# runtime bundled just for them:
-#
-#   /usr/lib/pct-client/node/bin/node       bundled, pinned Node runtime
-#   /usr/lib/pct-client/dist/main.js        pct-client-bridge entry point
-#   /usr/lib/pct-client/dist/agent/main.js  pct-client-agent entry point
-#   /usr/lib/pct-client/node_modules/       production deps (ws, zod)
-#   /usr/lib/systemd/system/pct-client-bridge.service   system unit
-#   /usr/lib/systemd/user/pct-client-agent.service      systemd --user unit
-#   /usr/lib/tmpfiles.d/pct-client.conf                 /run/pct socket dir
-#   /etc/default/pct-client-bridge                      bridge EnvironmentFile
-#
-# The bundled runtime is why this exists: the distro's Node packages lag behind
-# what the agent needs, so the package ships its own (CLAUDE.md -> "Client
-# agent"; docs/client-install.md step 5a; docs/client-notifications.md).
-#
-# License boundary (docs/licensing-analysis.md): this packages only this repo's
-# own permissively-licensed TypeScript plus its MIT deps (ws, zod) and the
-# official Node runtime (MIT/BSD/ASL-2.0). No GPL code is linked or vendored,
-# and this touches the CLIENT package only — never the dashboard image, whose
-# GPL-free invariant (license-guard.yml) is unaffected. GPL client tools
-# (Timekpr-nExT, e2guardian) are installed separately from apt by the installer.
+# build-deb.sh — assemble the pct-client Debian package (#106) with a pinned,
+# SHA-256-verified bundled Node.js runtime under /usr/lib/pct-client/node.
 #
 # Usage:
 #   client/agent/build-deb.sh [--output PATH] [--version VER] [--arch ARCH]
 #
-#   --output PATH   Where to write the .deb
-#                   (default: <script dir>/dist/pct-client_<version>_<arch>.deb).
-#   --version VER   Package version (default: $PCT_DEB_VERSION, else the git
-#                   tag via `git describe`, else 0.0.0).
-#   --arch ARCH     Debian architecture: amd64 (default) or arm64.
+#   --output PATH   Destination .deb (default: dist/pct-client_<ver>_<arch>.deb)
+#   --version VER   Debian version (default: $PCT_DEB_VERSION, git describe, else 0.0.0+...)
+#   --arch ARCH     amd64 (default) or arm64
 #
-# Environment (mainly for tests / offline builds):
-#   PCT_NODE_TARBALL  Path to a pre-fetched node-vX-linux-ARCH.tar.xz; skips the
-#                     download. Still SHA-256 verified (see PCT_NODE_SHA256).
-#   PCT_NODE_SHA256   Override the expected tarball SHA-256 (defaults to the pin
-#                     in ./NODE_VERSION). Lets a test inject a stub tarball.
-#   PCT_DEB_VERSION   Default for --version.
+# Env: PCT_NODE_TARBALL (offline tarball), PCT_NODE_SHA256 (hash override), PCT_DEB_VERSION.
 
 set -euo pipefail
 
@@ -111,14 +79,14 @@ if [ -z "$VERSION" ]; then
 	VERSION="$(git -C "$SCRIPT_DIR" describe --tags --always 2>/dev/null || true)"
 	VERSION="${VERSION#v}"
 fi
-# A Debian upstream version must start with a digit. `git describe --always`
-# with no tags yields a bare commit hash (often letter-led), so fall back to a
-# sortable dev version rather than emit a policy-nonconforming one. Releases
-# pass --version explicitly (#168).
+# Debian upstream versions must start with a digit and use [0-9A-Za-z.+:~-].
 case "$VERSION" in
 [0-9]*) : ;;
 *) VERSION="0.0.0+${VERSION:-unknown}" ;;
 esac
+if [[ ! "$VERSION" =~ ^[0-9][0-9A-Za-z.+:~-]*$ ]]; then
+	die "invalid Debian version: $VERSION"
+fi
 
 : "${OUTPUT:=${SCRIPT_DIR}/dist/pct-client_${VERSION}_${ARCH}.deb}"
 
@@ -127,7 +95,7 @@ echo "build-deb.sh: building pct-client ${VERSION} (${ARCH}) with Node ${NODE_VE
 # --- Staging area -----------------------------------------------------------
 STAGE="$(mktemp -d)"
 WORK="$(mktemp -d)"
-cleanup() { rm -rf "$STAGE" "$WORK"; }
+cleanup() { rm -rf -- "$STAGE" "$WORK"; }
 trap cleanup EXIT
 
 PKG_ROOT="${STAGE}/usr/lib/pct-client"
@@ -139,9 +107,9 @@ mkdir -p "$PKG_ROOT" \
 	"${STAGE}/DEBIAN"
 
 # --- Compile the TypeScript -------------------------------------------------
-echo "build-deb.sh: compiling TypeScript -> dist/"
-(cd "$SCRIPT_DIR" && npm run --silent build)
-cp -r "${SCRIPT_DIR}/dist" "${PKG_ROOT}/dist"
+# Emit directly into the stage so prior .deb artifacts in dist/ are never copied.
+echo "build-deb.sh: compiling TypeScript -> staged dist/"
+(cd "$SCRIPT_DIR" && npm run --silent build -- --outDir "${PKG_ROOT}/dist")
 
 # --- Stage production node_modules ------------------------------------------
 # ws and zod are dependency-free, so copying the named production deps from the
@@ -180,12 +148,12 @@ if [ -n "${PCT_NODE_TARBALL:-}" ]; then
 else
 	TARBALL="${WORK}/${TARBALL_NAME}"
 	echo "build-deb.sh: downloading ${TARBALL_NAME}"
-	curl -fsSL --retry 3 -o "$TARBALL" "${NODE_DOWNLOAD_BASE}/v${NODE_VERSION}/${TARBALL_NAME}" ||
+	curl -fsSL --retry 3 -o "$TARBALL" -- "${NODE_DOWNLOAD_BASE}/v${NODE_VERSION}/${TARBALL_NAME}" ||
 		die "failed to download ${TARBALL_NAME}"
 fi
 
 echo "build-deb.sh: verifying Node tarball SHA-256"
-ACTUAL_SHA="$(sha256sum "$TARBALL" | cut -d' ' -f1)"
+ACTUAL_SHA="$(sha256sum -- "$TARBALL" | cut -d' ' -f1)"
 [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] ||
 	die "Node tarball SHA-256 mismatch: got ${ACTUAL_SHA}, expected ${EXPECTED_SHA}"
 
@@ -195,11 +163,14 @@ NODE_SRC="${WORK}/node-v${NODE_VERSION}-linux-${NODE_ARCH}"
 [ -x "${NODE_SRC}/bin/node" ] || die "extracted tarball has no bin/node at ${NODE_SRC}"
 mkdir -p "${PKG_ROOT}/node/bin"
 cp "${NODE_SRC}/bin/node" "${PKG_ROOT}/node/bin/node"
-[ -f "${NODE_SRC}/LICENSE" ] && cp "${NODE_SRC}/LICENSE" "${PKG_ROOT}/node/LICENSE"
+if [ -f "${NODE_SRC}/LICENSE" ]; then
+	cp "${NODE_SRC}/LICENSE" "${PKG_ROOT}/node/LICENSE"
+fi
 
 # --- Static package files ---------------------------------------------------
 PKG="${SCRIPT_DIR}/packaging"
-cp "${PKG}/systemd/pct-client-bridge.service" "${STAGE}/usr/lib/systemd/system/"
+sed -e "s/@VERSION@/${VERSION}/" \
+	"${PKG}/systemd/pct-client-bridge.service" >"${STAGE}/usr/lib/systemd/system/pct-client-bridge.service"
 cp "${PKG}/systemd/pct-client-agent.service" "${STAGE}/usr/lib/systemd/user/"
 cp "${PKG}/tmpfiles.d/pct-client.conf" "${STAGE}/usr/lib/tmpfiles.d/"
 cp "${PKG}/default/pct-client-bridge" "${STAGE}/etc/default/pct-client-bridge"

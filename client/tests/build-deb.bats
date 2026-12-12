@@ -1,23 +1,21 @@
 #!/usr/bin/env bats
-#
-# Tests for client/agent/build-deb.sh — the builder that produces the pct-client
-# Debian package (#106): pct-client-bridge (system unit) + pct-client-agent
-# (systemd --user unit), bundling their own Node runtime under
-# /usr/lib/pct-client/node.
-#
-# The real Node runtime (~30 MB) is NOT downloaded here: setup_file synthesises
-# a tiny STUB tarball with the expected `node-vX-linux-x64/bin/node` layout and
-# passes it via PCT_NODE_TARBALL + PCT_NODE_SHA256, so the packaging is exercised
-# fully offline and fast. The real download + SHA-256 pin is validated at release
-# time (#168); a dedicated test below checks the mismatch path.
+# Offline tests for client/agent/build-deb.sh (#106) using a stub Node tarball
+# via PCT_NODE_TARBALL + PCT_NODE_SHA256.
+
+make_stub_tarball() {
+	local node_arch="$1" dest_dir="$2" out_tarball="$3"
+	local root="${dest_dir}/node-v${NODE_VER}-linux-${node_arch}"
+	mkdir -p "${root}/bin"
+	printf '#!/bin/sh\necho stub-node\n' >"${root}/bin/node"
+	chmod +x "${root}/bin/node"
+	printf 'stub license\n' >"${root}/LICENSE"
+	tar -C "$dest_dir" -cJf "$out_tarball" "node-v${NODE_VER}-linux-${node_arch}"
+}
 
 setup_file() {
 	AGENT_DIR="$(cd "${BATS_TEST_DIRNAME}/../agent" && pwd)"
 	export AGENT_DIR
 
-	# The build compiles the agent TypeScript, so its devDeps must be present.
-	# Self-provision (like build-install-bundle.bats builds within the test) so
-	# this runs in the deps-free `client-tests` CI job without extra wiring.
 	if [ ! -d "${AGENT_DIR}/node_modules" ]; then
 		(cd "$AGENT_DIR" && npm ci --no-audit --no-fund) >/dev/null 2>&1
 	fi
@@ -25,17 +23,11 @@ setup_file() {
 	WORKDIR="$(mktemp -d)"
 	export WORKDIR
 
-	# Pinned Node version drives the stub tarball's internal directory name.
 	NODE_VER="$(. "${AGENT_DIR}/NODE_VERSION" && printf '%s' "$NODE_VERSION")"
 	export NODE_VER
-	local stubroot="${WORKDIR}/node-v${NODE_VER}-linux-x64"
-	mkdir -p "${stubroot}/bin"
-	printf '#!/bin/sh\necho stub-node\n' >"${stubroot}/bin/node"
-	chmod +x "${stubroot}/bin/node"
-	printf 'stub license\n' >"${stubroot}/LICENSE"
 	STUB_TARBALL="${WORKDIR}/node-stub.tar.xz"
 	export STUB_TARBALL
-	tar -C "$WORKDIR" -cJf "$STUB_TARBALL" "node-v${NODE_VER}-linux-x64"
+	make_stub_tarball x64 "$WORKDIR" "$STUB_TARBALL"
 	STUB_SHA="$(sha256sum "$STUB_TARBALL" | cut -d' ' -f1)"
 	export STUB_SHA
 
@@ -112,6 +104,7 @@ teardown_file() {
 	[ -f "$unit" ]
 	run cat "$unit"
 	[[ "$output" == *"User=pct-agent"* ]]
+	[[ "$output" == *"Environment=PCT_BRIDGE_AGENT_VERSION=9.9.9"* ]]
 	[[ "$output" == *"EnvironmentFile=/etc/default/pct-client-bridge"* ]]
 	[[ "$output" == *"ExecStart=/usr/lib/pct-client/node/bin/node /usr/lib/pct-client/dist/main.js"* ]]
 	[[ "$output" == *"WantedBy=multi-user.target"* ]]
@@ -194,6 +187,12 @@ teardown_file() {
 	[[ "$output" == *"unsupported --arch"* ]]
 }
 
+@test "rejects an invalid Debian version" {
+	run bash "${AGENT_DIR}/build-deb.sh" --version '1.0/bad' --output "${WORKDIR}/bad.deb"
+	[ "$status" -ne 0 ]
+	[[ "$output" == *"invalid Debian version"* ]]
+}
+
 @test "--help prints usage and exits 0" {
 	run bash "${AGENT_DIR}/build-deb.sh" --help
 	[ "$status" -eq 0 ]
@@ -202,14 +201,10 @@ teardown_file() {
 }
 
 @test "builds an arm64 package from the arm64 stub + SHA" {
-	# Exercises the arch -> NODE_ARCH mapping and the SHA256_LINUX_ARM64 branch.
-	local root="${WORKDIR}/arm64/node-v${NODE_VER}-linux-arm64"
-	mkdir -p "${root}/bin"
-	printf '#!/bin/sh\necho stub-node\n' >"${root}/bin/node"
-	chmod +x "${root}/bin/node"
-	printf 'stub license\n' >"${root}/LICENSE"
-	local tarball="${WORKDIR}/arm64/node-arm64.tar.xz"
-	tar -C "${WORKDIR}/arm64" -cJf "$tarball" "node-v${NODE_VER}-linux-arm64"
+	local arm_dir="${WORKDIR}/arm64"
+	mkdir -p "$arm_dir"
+	local tarball="${arm_dir}/node-arm64.tar.xz"
+	make_stub_tarball arm64 "$arm_dir" "$tarball"
 	local sha
 	sha="$(sha256sum "$tarball" | cut -d' ' -f1)"
 	local deb="${WORKDIR}/pct-client_9.9.9_arm64.deb"
