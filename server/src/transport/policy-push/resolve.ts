@@ -63,13 +63,9 @@ export interface PolicyPushResolveInput {
   /** The reference instant the week and "today" are resolved against. */
   readonly now: Date;
   /**
-   * Date-specific overrides (#399), in precedence order. Optional — omit
-   * (default `[]`) for the standing recurring push, which keeps exceptions out
-   * of the weekly grid (ADR 0012 §3). The date-override enforcement push passes
-   * the user's active exceptions so an override's day is folded into the
-   * allowed-hours grid it pushes. Exceptions never change the seconds limits
-   * (`perWeekdaySeconds` / weekly / monthly) — an additive time amount is a
-   * `Grant`, not an exception — so only {@link ResolvedPolicyPush.weekly} differs.
+   * Optional date-specific overrides (#399) in precedence order; defaults to `[]`.
+   * Exceptions affect {@link ResolvedPolicyPush.weekly} allowed-hours only, never
+   * seconds limits (grants handle additive time).
    */
   readonly exceptions?: readonly ExceptionInput[];
 }

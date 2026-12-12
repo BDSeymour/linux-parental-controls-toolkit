@@ -1,7 +1,7 @@
 # Plan — #399 Push date-specific exception overrides to the client (and revert)
 
 Roadmap: `docs/roadmap.md` → Phase 13 (the enforcement follow-up ADR 0012 §3 defers).
-Issue: [#399](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/399).
+Issue: [#399](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/399).
 Builds on: #142 / PR #398 (ADR 0012, resolver-side exception composition), #84
 (offline queue + replay), #143 (effective-policy resolver), #140 (weekly
 allowed-hours grid), #232 (platform runner seam).
@@ -38,8 +38,8 @@ in the dashboard but never reaches the device.
    standing grid would alias onto *next* Tuesday. So the **standing push stays
    exception-free** (the clean recurring baseline / revert target), and a
    dedicated scheduler pushes the exception-inclusive grid for the current
-   reference week, reconciling daily so any weekday-slot aliasing self-corrects
-   well within the 7-day horizon.
+   reference week, reconciling periodically (default every 15 minutes) so any
+   weekday-slot aliasing self-corrects well within the 7-day horizon.
 
 ## Design
 

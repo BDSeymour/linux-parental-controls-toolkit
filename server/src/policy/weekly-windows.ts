@@ -11,23 +11,11 @@
  * weekday, ready to hand to {@link TimekprClient.setWeeklyAllowedHours} /
  * `buildWeeklyAllowedHoursCommands`.
  *
- * By default only the **recurring** layer is resolved: no budgets, no grants,
- * no date-specific overrides — the exception-free grid the standing `timekpra`
- * push consumes and the clean baseline a date-specific override reverts to. A
- * one-off calendar date is not a weekly-recurring pattern, so exceptions stay
- * out of that grid (ADR 0012 §3).
- *
- * The optional {@link WeeklyWindowsInput.exceptions} is the one exception to
- * that: it lets the date-override enforcement push (#399) resolve the seven days
- * of a *specific reference week* with the user's active overrides folded in,
- * producing the exception-inclusive grid to push when an override's window
- * arrives (and, once the override ages out, the same call with no active
- * exception yields the standing grid again — the revert). It is keyed by ISO
- * weekday like the recurring grid, so its caller reconciles it daily to keep
- * any weekday-slot aliasing (this Tuesday vs. next Tuesday) from outliving the
- * override — see `transport/exception-push`. Omit it (the default `[]`) for the
- * standing push and every existing caller: the result is byte-identical to the
- * recurring-only grid.
+ * By default only the **recurring** layer is resolved (no budgets, grants, or
+ * date-specific overrides — ADR 0012 §3). Passing {@link WeeklyWindowsInput.exceptions}
+ * folds active overrides into the resolved reference week for the date-override
+ * enforcement push (#399), which reconciles periodically so weekday-slot
+ * aliasing does not outlive an override. Omit it for the standing push.
  *
  * License boundary: none touched — pure TypeScript over the policy model and a
  * type-only import of the transport's weekly shape.
@@ -53,12 +41,7 @@ export interface WeeklyWindowsInput {
   readonly tz: string;
   /** Any instant within the target week; its seven local days are resolved. */
   readonly reference: Date;
-  /**
-   * Date-specific overrides (#142/#399), in precedence order, to fold into each
-   * day of the resolved week. Optional — omit (default `[]`) for the recurring
-   * standing grid; the date-override push passes the user's active exceptions so
-   * an override's day resolves to its overridden `allowedWindows`.
-   */
+  /** Optional date-specific overrides (#399) in precedence order; defaults to `[]` (standing grid). */
   readonly exceptions?: readonly ExceptionInput[];
 }
 

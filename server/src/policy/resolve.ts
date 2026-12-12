@@ -374,10 +374,18 @@ function exceptionWindowOnDay(
   const startMs = Math.max(fromMs, dayStart.getTime());
   const endMs = Math.min(exc.expiresAt.getTime(), dayEnd.getTime());
   if (startMs >= endMs) return null;
-  return {
-    start: Math.round((startMs - dayStart.getTime()) / MS_PER_MINUTE),
-    end: Math.round((endMs - dayStart.getTime()) / MS_PER_MINUTE),
-  };
+  // Map full-day endpoints to [0, MINUTES_PER_DAY] and clamp to 1440 so 23h
+  // spring-forward and 25h fall-back DST days stay within [0, 1440].
+  const start =
+    startMs <= dayStart.getTime()
+      ? 0
+      : Math.min(MINUTES_PER_DAY, Math.round((startMs - dayStart.getTime()) / MS_PER_MINUTE));
+  const end =
+    endMs >= dayEnd.getTime()
+      ? MINUTES_PER_DAY
+      : Math.min(MINUTES_PER_DAY, Math.round((endMs - dayStart.getTime()) / MS_PER_MINUTE));
+  if (start >= end) return null;
+  return { start, end };
 }
 
 /** Is `grant` live and overlapping the day's `[dayStart, dayEnd)` UTC bounds? */

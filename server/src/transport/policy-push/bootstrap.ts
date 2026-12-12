@@ -259,12 +259,8 @@ export function createPolicyPushTransport(
       ),
   });
 
-  // The date-override enforcement push (#399) shares the standing push machinery
-  // but resolves with the user's active date-specific exceptions folded into the
-  // allowed-hours grid (`includeExceptions`). It re-reads the override state on
-  // every run, so a queued override replayed after its window closed resolves to
-  // the standing grid (the revert). Same platform registry / attribution as the
-  // system push above.
+  // Exception-inclusive push executor (#399); re-reads DB state on replay so an
+  // expired queued override auto-reverts to standing.
   const exceptionExecutor = createPolicyPushExecutor({
     db,
     registry,
@@ -284,10 +280,7 @@ export function createPolicyPushTransport(
   });
   const drainer = startOfflineQueueDrainer({ db, probe, executor: drainExecutor, log });
 
-  // The date-override reconcile scheduler (#399): each tick it pushes the
-  // exception-inclusive weekly grid for users with an active override (and
-  // reverts once it lapses) through `exceptionExecutor` + the offline queue.
-  // Started here (like the drainer) only because the live SSH transport exists.
+  // Date-override reconcile scheduler (#399), started only with live SSH transport.
   const overridePush = startDateOverridePush({
     db,
     executor: exceptionExecutor,

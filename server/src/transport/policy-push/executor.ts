@@ -97,14 +97,9 @@ export interface PolicyPushExecutorOptions {
   /** Clock for the reference instant; overridable in tests. Defaults to `new Date()`. */
   readonly now?: () => Date;
   /**
-   * When `true`, the effective push also composes the user's active
-   * date-specific exceptions (own + inherited group, `gatherUserExceptions`,
-   * ADR 0012 precedence) into the allowed-hours grid — the #399 date-override
-   * enforcement push. The standing push leaves this `false` (the default) so the
-   * recurring `timekpra` grid stays exception-free (ADR 0012 §3). Because the
-   * executor re-resolves from the DB on every run, a queued override replayed
-   * after its window has closed simply resolves to the standing grid — the
-   * revert is automatic.
+   * When `true`, fold `gatherUserExceptions` into the allowed-hours grid (#399).
+   * Defaults to `false` (standing recurring push). Re-read from DB on every run
+   * so a queued override replayed after expiry resolves back to standing.
    */
   readonly includeExceptions?: boolean;
 }
@@ -174,10 +169,6 @@ export function createPolicyPushExecutor(options: PolicyPushExecutorOptions): Ac
     // reaches the client instead of being display-only.
     const budgets = gatherUserBudgets(db, userId);
     const schedules = gatherUserScheduleRules(db, userId);
-    // The date-override push (#399) folds active exceptions into the allowed-hours
-    // grid; the standing push omits them so the recurring grid stays
-    // exception-free (ADR 0012 §3). Re-read here so a queued override replayed
-    // after its window closed resolves to the standing grid (auto-revert).
     const exceptions = includeExceptions ? gatherUserExceptions(db, userId) : undefined;
 
     await runner.enforce({

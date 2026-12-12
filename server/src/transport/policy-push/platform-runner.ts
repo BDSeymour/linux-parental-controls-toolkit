@@ -59,13 +59,7 @@ export interface PolicyEnforcementContext {
   readonly budgets: readonly BudgetInput[];
   /** The reference instant the week and "today" are resolved against. */
   readonly now: Date;
-  /**
-   * The user's active date-specific overrides (#399), in precedence order.
-   * Optional — the standing push omits it (the recurring grid stays
-   * exception-free, ADR 0012 §3); the date-override enforcement push supplies
-   * the user's own + inherited group exceptions so the runner folds them into
-   * the allowed-hours grid it pushes.
-   */
+  /** Optional date-specific overrides (#399) in precedence order; omitted by standing pushes. */
   readonly exceptions?: readonly ExceptionInput[];
 }
 

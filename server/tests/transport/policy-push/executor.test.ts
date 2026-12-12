@@ -51,6 +51,7 @@ interface RecordedClient {
   readonly client: PolicyPushClient;
   readonly calls: string[];
   built?: PolicyPushClientTarget;
+  weekly?: WeeklyAllowedWindows;
 }
 
 function recordingClient(behaviour?: { rejectWith?: Error }): RecordedClient {
@@ -74,6 +75,7 @@ function recordingClient(behaviour?: { rejectWith?: Error }): RecordedClient {
         await maybeReject();
       },
       async setWeeklyAllowedHours(weekly) {
+        rec.weekly = weekly;
         calls.push(`setWeeklyAllowedHours:${weekly.size}`);
         await maybeReject();
       },
@@ -93,6 +95,8 @@ function linuxExecutor(args: {
   buildClient: PolicyPushClientFactory;
   runnerLog?: PolicyPushRunnerLogger;
   executorLog?: PolicyPushExecutorLogger;
+  includeExceptions?: boolean;
+  now?: () => Date;
 }): ActionExecutor {
   const runner = createLinuxPolicyRunner({
     buildClient: args.buildClient,
@@ -104,6 +108,8 @@ function linuxExecutor(args: {
     defaultTz: args.defaultTz,
     registry,
     ...(args.executorLog !== undefined ? { log: args.executorLog } : {}),
+    ...(args.includeExceptions !== undefined ? { includeExceptions: args.includeExceptions } : {}),
+    ...(args.now !== undefined ? { now: args.now } : {}),
   });
 }
 
@@ -568,35 +574,18 @@ describe("createPolicyPushExecutor", () => {
   });
 
   describe("date-specific override push (includeExceptions, #399)", () => {
-    // A fixed mid-week instant (Wed 2026-06-17 12:00 UTC): the reference week is
-    // Mon 2026-06-15 … Sun 2026-06-21, so an override on the 17th is ISO weekday 3.
+    // Wed 2026-06-17 12:00 UTC → reference week Mon 2026-06-15 … Sun 2026-06-21 (Wed = weekday 3).
     const NOW = new Date("2026-06-17T12:00:00Z");
+    const WED_WINDOW = {
+      effectiveFrom: new Date("2026-06-17T00:00:00Z"),
+      expiresAt: new Date("2026-06-18T00:00:00Z"),
+    } as const;
 
-    /** A recording client that captures the weekly allowed-hours grid it was pushed. */
-    function capturingClient(): { client: PolicyPushClient; weekly?: WeeklyAllowedWindows } {
-      const rec: { client: PolicyPushClient; weekly?: WeeklyAllowedWindows } = {
-        client: {
-          setTimeLimits: () => Promise.resolve(),
-          setTimeLimitWeek: () => Promise.resolve(),
-          setTimeLimitMonth: () => Promise.resolve(),
-          setWeeklyAllowedHours: (weekly) => {
-            rec.weekly = weekly;
-            return Promise.resolve();
-          },
-        },
-      };
-      return rec;
-    }
-
-    function overrideExecutor(
-      rec: { client: PolicyPushClient },
-      includeExceptions: boolean,
-    ): ActionExecutor {
-      const runner = createLinuxPolicyRunner({ buildClient: () => rec.client });
-      return createPolicyPushExecutor({
+    function runOverride(rec: RecordedClient, includeExceptions: boolean): ActionExecutor {
+      return linuxExecutor({
         db,
         defaultTz: "UTC",
-        registry: createPlatformRunnerRegistry([runner]),
+        buildClient: () => rec.client,
         includeExceptions,
         now: () => NOW,
       });
@@ -604,43 +593,27 @@ describe("createPolicyPushExecutor", () => {
 
     it("folds an active overall deny override into the pushed grid when includeExceptions is set", async () => {
       const { userId, clientId } = setup();
-      createException(db, {
-        userId,
-        targetKind: "overall",
-        action: "deny",
-        effectiveFrom: new Date("2026-06-17T00:00:00Z"),
-        expiresAt: new Date("2026-06-18T00:00:00Z"),
-      });
+      createException(db, { userId, targetKind: "overall", action: "deny", ...WED_WINDOW });
 
-      const rec = capturingClient();
-      await overrideExecutor(rec, true)(action(clientId, userId));
+      const rec = recordingClient();
+      await runOverride(rec, true)(action(clientId, userId));
 
-      // Wednesday (weekday 3) is denied by the override; the rest stay unrestricted.
       expect(rec.weekly?.get(3)).toEqual([]);
       expect(rec.weekly?.get(1)).toEqual([{ start: 0, end: 1440 }]);
     });
 
     it("ignores exceptions for the standing push (includeExceptions defaults false)", async () => {
       const { userId, clientId } = setup();
-      createException(db, {
-        userId,
-        targetKind: "overall",
-        action: "deny",
-        effectiveFrom: new Date("2026-06-17T00:00:00Z"),
-        expiresAt: new Date("2026-06-18T00:00:00Z"),
-      });
+      createException(db, { userId, targetKind: "overall", action: "deny", ...WED_WINDOW });
 
-      const rec = capturingClient();
-      await overrideExecutor(rec, false)(action(clientId, userId));
+      const rec = recordingClient();
+      await runOverride(rec, false)(action(clientId, userId));
 
-      // The recurring grid is exception-free: Wednesday stays unrestricted.
       expect(rec.weekly?.get(3)).toEqual([{ start: 0, end: 1440 }]);
     });
 
     it("resolves an expired override to the standing grid (auto-revert on replay)", async () => {
       const { userId, clientId } = setup();
-      // Its window closed before NOW — a queued override replayed after expiry
-      // must resolve to the standing grid (the executor re-reads at run time).
       createException(db, {
         userId,
         targetKind: "overall",
@@ -649,8 +622,8 @@ describe("createPolicyPushExecutor", () => {
         expiresAt: new Date("2026-06-11T00:00:00Z"),
       });
 
-      const rec = capturingClient();
-      await overrideExecutor(rec, true)(action(clientId, userId));
+      const rec = recordingClient();
+      await runOverride(rec, true)(action(clientId, userId));
 
       for (const weekday of [1, 2, 3, 4, 5, 6, 7] as const) {
         expect(rec.weekly?.get(weekday)).toEqual([{ start: 0, end: 1440 }]);
@@ -665,14 +638,12 @@ describe("createPolicyPushExecutor", () => {
         userGroupId: group.id,
         targetKind: "overall",
         action: "deny",
-        effectiveFrom: new Date("2026-06-17T00:00:00Z"),
-        expiresAt: new Date("2026-06-18T00:00:00Z"),
+        ...WED_WINDOW,
       });
 
-      const rec = capturingClient();
-      await overrideExecutor(rec, true)(action(clientId, userId));
+      const rec = recordingClient();
+      await runOverride(rec, true)(action(clientId, userId));
 
-      // The group-inherited override reaches the pushed grid, not just the user's own.
       expect(rec.weekly?.get(3)).toEqual([]);
     });
   });

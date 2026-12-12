@@ -276,4 +276,42 @@ describe("resolveWeeklyAllowedWindows — date-specific overrides (#399)", () =>
       expect(byWeekday.get(weekday)).toEqual([{ start: 0, end: 1440 }]);
     }
   });
+
+  it("clamps whole-day overrides cleanly across 25h fall-back and 23h spring-forward DST days", () => {
+    // 2026-11-01 (Sunday, weekday 7) in America/New_York is a 25-hour fall-back day.
+    const fallBack = resolveWeeklyAllowedWindows({
+      schedules: [],
+      tz: "America/New_York",
+      reference: new Date("2026-11-01T12:00:00Z"),
+      exceptions: [
+        mkException({
+          action: "allow",
+          effectiveFrom: new Date("2026-11-01T00:00:00-04:00"),
+          expiresAt: new Date("2026-11-02T00:00:00-05:00"),
+        }),
+      ],
+    });
+    expect(fallBack.get(7)).toEqual([{ start: 0, end: 1440 }]);
+    expect(() => buildWeeklyAllowedHoursCommands("alice", fallBack)).not.toThrow();
+
+    // 2026-03-08 (Sunday, weekday 7) in America/New_York is a 23-hour spring-forward day.
+    const springForward = resolveWeeklyAllowedWindows({
+      schedules: [],
+      tz: "America/New_York",
+      reference: new Date("2026-03-08T12:00:00Z"),
+      exceptions: [
+        mkException({
+          action: "deny",
+          effectiveFrom: new Date("2026-03-08T00:00:00-05:00"),
+          expiresAt: new Date("2026-03-09T00:00:00-04:00"),
+        }),
+      ],
+    });
+    expect(springForward.get(7)).toEqual([]);
+    expect(buildWeeklyAllowedHoursCommands("alice", springForward)[0]).toEqual([
+      "--setalloweddays",
+      "alice",
+      "1;2;3;4;5;6",
+    ]);
+  });
 });

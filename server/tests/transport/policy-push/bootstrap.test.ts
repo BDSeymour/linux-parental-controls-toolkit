@@ -11,9 +11,11 @@ import { loadSettings, type Settings } from "../../../src/config.js";
 import {
   createBudget,
   createClient,
+  createException,
   createUser,
   upsertLink,
 } from "../../../src/policy/repository.js";
+import { EXCEPTION_PUSH_REASON } from "../../../src/transport/exception-push/index.js";
 import {
   createPolicyPushTransport,
   sshReachabilityProbe,
@@ -251,6 +253,59 @@ describe("createPolicyPushTransport", () => {
     expect(entries.every((e) => e.actor === "admin" && e.clientId === clientId)).toBe(true);
 
     transport.dispose();
+  });
+
+  it("wires the date-override scheduler over the audited SSH transport and tears down on dispose (#399)", async () => {
+    const userId = createUser(db, { displayName: "Alice", tz: "UTC" }).id;
+    const clientId = createClient(db, { hostname: "mint-01", sshUser: "pct-agent" }).id;
+    upsertLink(db, userId, clientId, { osUsername: "alice", osUserRef: "1001" });
+    createException(db, {
+      userId,
+      targetKind: "overall",
+      action: "deny",
+      effectiveFrom: new Date("2026-06-17T00:00:00Z"),
+      expiresAt: new Date("2026-06-18T00:00:00Z"),
+    });
+
+    const ssh = fakeSsh();
+    const transport = createPolicyPushTransport({
+      settings: loadSettings({
+        PCT_SECRET_KEY: "test-secret-key",
+        PCT_EXCEPTION_PUSH_CRON: "* * * * * *",
+      }),
+      db,
+      log,
+      loadCredentials: () => ({ privateKey: "FAKE-KEY" }),
+      sshTransport: ssh,
+      now: () => new Date("2026-06-17T12:00:00Z"),
+    });
+
+    try {
+      await vi.waitFor(
+        () => {
+          expect(
+            ssh.checked.some(
+              (argv) => argv.includes("--setalloweddays") && argv.includes("1;2;4;5;6;7"),
+            ),
+          ).toBe(true);
+        },
+        { timeout: 3000 },
+      );
+
+      const entries = listAuditEntries(db, { limit: 50 });
+      expect(
+        entries.some(
+          (e) =>
+            e.clientId === clientId &&
+            e.userId === userId &&
+            e.actor === "system" &&
+            e.reason === EXCEPTION_PUSH_REASON,
+        ),
+      ).toBe(true);
+    } finally {
+      transport.dispose();
+    }
+    expect(ssh.disposed).toBe(1);
   });
 });
 
