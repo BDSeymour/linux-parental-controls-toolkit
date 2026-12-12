@@ -1,15 +1,15 @@
-# ADR 0014 — Dashboard privilege model on clients (`pct-agent` sudo)
+# ADR 0018 — Dashboard privilege model on clients (`pct-agent` sudo)
 
 - **Status:** Proposed (2026-08-23)
-- **Issue:** [#345](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/345)
+- **Issue:** [#345](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/345)
 - **Phase:** cross-cutting; gates the client reconfigure/upgrade chain
-  ([#346](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/346)
+  ([#346](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/346)
   per-command sudoers drop-in →
-  [#348](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/348)
+  [#348](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/348)
   reconcile playbook + API →
-  [#349](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/349)
+  [#349](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/349)
   admin upgrade UI), and records the push-vs-pull axis the outbound-channel
-  spike ([#350](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/350))
+  spike ([#350](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/350))
   explores.
 
 > **Why Proposed, not Accepted.** #345 leaned toward a "per-command sudoers"
@@ -109,7 +109,7 @@ Rationale:
   the reconcile/upgrade chain now, with a small, testable, well-documented,
   dashboard-owned grant that is cleanly separated from the timekpra rule.
 - **Option B is the answer when the trust boundary changes** — notably the
-  cloud-hosted stretch ([#27](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/27)),
+  cloud-hosted stretch ([#27](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/27)),
   where the control plane leaves the home and "the dashboard is trusted" no
   longer holds. Capturing B here means that future does not start from a broad
   grant with no plan to tighten it.
@@ -153,11 +153,7 @@ bounded"). The supervised user's privilege is unchanged (still no sudo).
 - No license-boundary impact: `timekpra` and Ansible stay subprocesses; no GPL
   linkage or image-bundled GPL binaries are introduced (`CLAUDE.md` → "License
   boundaries"). This ADR concerns only the sudo surface of the SSH principal.
-- **Verification is deferred to a live gate.** A real sudoers + Ansible-`become`
-  round-trip needs an actual client and cannot run in the scheduled-run sandbox;
-  it is verified separately under the #157-style live round-trip, following the
-  precedent set by [ADR 0009](0009-adguard-managed-supervisor.md) (managed
-  AdGuard Home verified against the real binary separately).
+- **Verification is deferred to a live gate** (#157-style real-client round-trip, per [ADR 0009](0009-adguard-managed-supervisor.md)).
 
 ## References
 

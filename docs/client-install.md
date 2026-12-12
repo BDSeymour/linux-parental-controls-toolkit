@@ -280,10 +280,10 @@ context", not "hostile actor with root". Specifically:
   NOPASSWD for `timekpra` only. The privilege the dashboard's `pct-agent`
   carries for **Ansible-driven** reconfiguration (the Phase-6 playbooks, and
   in-place upgrades) is a deliberate decision, not blanket root by default:
-  see [ADR 0014](adr/0014-client-privilege-model.md). Note that Ansible module
+  see [ADR 0018](adr/0018-client-privilege-model.md). Note that Ansible module
   `become` escalates by running the module interpreter as root, so meaningful
   *command-level* scoping of it is not a sudoers command-list but a fixed
-  wrapper redesign; ADR 0014 records the trade-off and proposes a dedicated,
+  wrapper redesign; ADR 0018 records the trade-off and proposes a dedicated,
   documented `become` drop-in for now, tightened to wrappers if the server
   ever leaves the household trust boundary (the cloud-hosted stretch #27).
   Either way this is admin-initiated **config management**, not
