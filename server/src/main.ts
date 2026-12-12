@@ -10,20 +10,64 @@
  * thin bootstrap whose only job is to validate settings, build the app,
  * install shutdown signal handlers, and listen.
  */
-import { loadSettings } from "./config.js";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import type { FastifyInstance } from "fastify";
+
+import { loadSettings, type Settings } from "./config.js";
 import { ensureServerSshKeyPair } from "./setup/ssh-keys.js";
 import { startAdGuardHealthPoll } from "./transport/adguard/index.js";
 import { startTimekprMirrorRefresh } from "./transport/timekpr-mirror/index.js";
-import { buildApp } from "./web/app.js";
+import { buildApp, type BuildAppOptions } from "./web/app.js";
 
 const HOST = "0.0.0.0";
 const PORT = 8000;
 
+/** Options for {@link bootstrapApp}. */
+export interface BootstrapAppOptions {
+  /** Parsed settings; defaults to {@link loadSettings} reading `process.env`. */
+  settings?: Settings;
+  /** Additional options forwarded to {@link buildApp} (e.g. `loggerStream` or `db` in tests). */
+  appOptions?: Omit<BuildAppOptions, "settings">;
+}
+
+/**
+ * Run the pre-listen boot sequence: generate the server SSH key pair (#39)
+ * before `buildApp()` reads credentials, buffering pre-app log lines and any
+ * keygen error into `app.log` so an unwritable volume degrades gracefully.
+ */
+export function bootstrapApp(options: BootstrapAppOptions = {}): FastifyInstance {
+  const settings = options.settings ?? loadSettings();
+  const deferredLogs: ((log: FastifyInstance["log"]) => void)[] = [];
+
+  try {
+    ensureServerSshKeyPair({
+      privateKeyPath: settings.sshPrivateKeyPath,
+      publicKeyPath: settings.sshPublicKeyPath,
+      log: {
+        info: (obj, msg) => {
+          deferredLogs.push((log) => (msg !== undefined ? log.info(obj, msg) : log.info(obj)));
+        },
+      },
+    });
+  } catch (err) {
+    deferredLogs.push((log) =>
+      log.error({ err }, "server SSH key bootstrap failed; continuing without a key"),
+    );
+  }
+
+  const app = buildApp({ ...options.appOptions, settings });
+  for (const emit of deferredLogs) emit(app.log);
+  return app;
+}
+
 async function main(): Promise<void> {
-  // Fail fast on a bad environment before binding a socket. The parsed
-  // settings feed the logger (#11) and transports in later phases.
+  // Fail fast on a bad environment before touching disk or binding a socket.
+  // The parsed settings feed SSH keygen, the logger (#11), and transports.
   const settings = loadSettings();
-  const app = buildApp({ settings });
+  const app = bootstrapApp({ settings });
 
   // On `docker stop` (SIGTERM) or Ctrl-C (SIGINT), close the app so Fastify's
   // onClose hooks run — notably closing the policy-store handle the app owns
@@ -38,21 +82,6 @@ async function main(): Promise<void> {
         },
       );
     });
-  }
-
-  // Generate the server's SSH key pair on first run if absent (#39, Phase-4
-  // step). In-process at boot like the migrator (#49), so the image ships no
-  // ssh-keygen binary. A keygen failure (e.g. an unwritable data volume) is
-  // logged and the dashboard still starts — enrolment just hands back no key
-  // (docs/server-deployment.md → "First-run setup") — rather than crashing.
-  try {
-    ensureServerSshKeyPair({
-      privateKeyPath: settings.sshPrivateKeyPath,
-      publicKeyPath: settings.sshPublicKeyPath,
-      log: app.log,
-    });
-  } catch (err) {
-    app.log.error(err, "server SSH key bootstrap failed; continuing without a key");
   }
 
   try {
@@ -86,8 +115,8 @@ async function main(): Promise<void> {
   // Start the Phase-8 enforcement loop (#327): the telemetry pull → #88 usage
   // rollup → per-activity enforcement sweep, on the telemetry cadence. Wired
   // here (not in buildApp) so building the app starts no timer; buildApp's
-  // onClose hook stops it. `null` when the SSH key is absent (nothing to reach),
-  // so the `?.` keeps a keyless first boot a no-op.
+  // onClose hook stops it. `null` only when SSH key bootstrap failed (nothing
+  // to reach), so the `?.` keeps a degraded keyless boot a no-op.
   app.enforcementPipeline?.start();
 
   // Start the Phase-11 scheduled retention purge (#137) on its cron cadence.
@@ -118,4 +147,20 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+// Guard entrypoint execution so tests can import `bootstrapApp` without
+// binding a socket or installing process signal handlers. Dereference symlinks
+// to match Node ESM's canonical `import.meta.url`.
+function isEntrypoint(argv1: string | undefined): boolean {
+  if (argv1 === undefined) return false;
+  let resolved: string;
+  try {
+    resolved = realpathSync(argv1);
+  } catch {
+    resolved = resolve(argv1);
+  }
+  return import.meta.url === pathToFileURL(resolved).href;
+}
+
+if (isEntrypoint(process.argv[1])) {
+  void main();
+}

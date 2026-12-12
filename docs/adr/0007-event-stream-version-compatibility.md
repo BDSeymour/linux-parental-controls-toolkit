@@ -1,8 +1,8 @@
 # ADR 0007 — Event-stream and API version-compatibility contract
 
 - **Status:** Accepted (2026-06-19) — decision only; implementation lands with the event stream in Phase 8b.
-- **Issue:** [#165](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/165)
-- **Phase:** 8b (underpins the Phase 14 fleet-update epic, [#163](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/163))
+- **Issue:** [#165](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/165)
+- **Phase:** 8b (underpins the Phase 14 fleet-update epic, [#163](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/163))
 
 ## Context
 
@@ -14,7 +14,7 @@ JSON frames (`grant.applied`, `policy.changed`, `enforce.force_close`,
 explicitly defers the exact wire format ("fix it during implementation,
 document it in a separate API reference once it stabilises").
 
-The Phase-14 fleet-update story ([#163](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/163))
+The Phase-14 fleet-update story ([#163](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/163))
 rests on one promise: **upgrade the server first, roll the clients
 afterwards.** That is only safe if a freshly-upgraded server can keep talking
 to clients that haven't updated yet — which requires the server and the bridge

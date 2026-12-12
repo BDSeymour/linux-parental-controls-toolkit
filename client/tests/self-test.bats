@@ -22,10 +22,29 @@ printf '%s:x:998:998:pct-agent:%s:/bin/bash\n' "$2" "${STUB_AGENT_HOME}"
 EOF
 
   # systemctl is-active <unit> -> "active" unless the unit is $STUB_INACTIVE_UNIT.
+  # systemctl --user is-active <unit> -> $STUB_USER_UNIT_STATE (default active).
   cat >"${BIN}/systemctl" <<'EOF'
 #!/usr/bin/env bash
+if [ "$1" = "--user" ]; then
+  state="${STUB_USER_UNIT_STATE:-active}"
+  echo "$state"
+  [ "$state" = "active" ] && exit 0
+  exit 3
+fi
 if [ "$2" = "${STUB_INACTIVE_UNIT:-}" ]; then echo inactive; exit 3; fi
 echo active
+EOF
+
+  # sudo stub: strip `-u <user>` and execute the command as the current user.
+  cat >"${BIN}/sudo" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-u" ]; then
+  shift 2
+fi
+if [ "$1" = "--" ]; then
+  shift
+fi
+exec "$@"
 EOF
 
   # curl ... -> a JSON object, unless told to fail or return a non-JSON body.
@@ -82,11 +101,20 @@ PCT_CLIENT_BEARER_TOKEN=deadbeef
 EOF
   chmod 600 "${STATE_DIR}/pct-client.env"
 
+  LINGER_DIR="${TMP}/linger"
+  RUN_USER_DIR="${TMP}/run-user"
+  mkdir -p "$LINGER_DIR" "$RUN_USER_DIR"
+
   # --- wire the script at the stubs/fixtures -----------------------------
   export PCT_GETENT="${BIN}/getent"
   export PCT_SYSTEMCTL="${BIN}/systemctl"
   export PCT_CURL="${BIN}/curl"
   export PCT_TIMEKPRA="${BIN}/timekpra"
+  export PCT_SUDO="${BIN}/sudo"
+  export PCT_LINGER_DIR="$LINGER_DIR"
+  export PCT_RUN_USER_DIR="$RUN_USER_DIR"
+  export PCT_AW_PROBE_ATTEMPTS=1
+  export PCT_AW_PROBE_DELAY=0
   export PCT_SUDOERS_DIR="$SUDOERS_DIR"
   export PCT_STATE_DIR="$STATE_DIR"
   export STUB_AGENT_HOME
@@ -223,10 +251,83 @@ run_selftest() { run env bash "$SCRIPT" "$@"; }
   [[ "$output" == *"present but disabled"* ]]
 }
 
+setup_aw_unit() {
+  local user="${1:-alice}" with_linger="${2:-1}" with_bus="${3:-0}"
+  mkdir -p "${STUB_AGENT_HOME}/.config/systemd/user/default.target.wants"
+  printf '[Unit]\nDescription=AW\n' >"${STUB_AGENT_HOME}/.config/systemd/user/aw-server.service"
+  ln -sfT ../aw-server.service "${STUB_AGENT_HOME}/.config/systemd/user/default.target.wants/aw-server.service"
+  [ "$with_linger" = "1" ] && : >"${PCT_LINGER_DIR}/${user}"
+  if [ "$with_bus" = "1" ]; then
+    command -v python3 >/dev/null 2>&1 || skip "python3 needed to bind a UNIX domain socket"
+    mkdir -p "${PCT_RUN_USER_DIR}/998"
+    python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "${PCT_RUN_USER_DIR}/998/bus"
+  fi
+}
+
 @test "aw-server unreachable -> failure" {
   STUB_CURL_FAIL=1 run_selftest --supervised-user alice
   [ "$status" -eq 1 ]
   [[ "$output" == *"no 2xx from"* ]]
+}
+
+@test "aw-server startup retry succeeds when second probe answers -> pass" {
+  local count_file="${TMP}/curl-count"
+  cat >"${BIN}/curl" <<EOS
+#!/usr/bin/env bash
+n=\$((\$(cat "${count_file}" 2>/dev/null || echo 0) + 1))
+printf '%s' "\$n" >"${count_file}"
+[ "\$n" -ge 2 ] || exit 7
+printf '{}'
+EOS
+  chmod +x "${BIN}/curl"
+  PCT_AW_PROBE_ATTEMPTS=2 PCT_AW_PROBE_DELAY=0 run_selftest --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[ok] aw-server reachable on 127.0.0.1:5600"* ]]
+}
+
+@test "aw-server unreachable because user has not logged in yet (unit enabled + linger, no bus) -> warning, exit 0" {
+  setup_aw_unit alice 1 0
+  STUB_CURL_FAIL=1 run_selftest --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[warn] aw-server reachable on 127.0.0.1:5600"* ]]
+  [[ "$output" == *"no active user session yet"* ]]
+  [[ "$output" == *"self-test passed with warnings"* ]]
+}
+
+@test "aw-server unreachable when unit is enabled with linger and inactive on user bus -> warning, exit 0" {
+  setup_aw_unit alice 1 1
+  STUB_CURL_FAIL=1 STUB_USER_UNIT_STATE=inactive run_selftest --supervised-user alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[warn] aw-server reachable on 127.0.0.1:5600"* ]]
+  [[ "$output" == *"unit inactive"* ]]
+  [[ "$output" == *"self-test passed with warnings"* ]]
+}
+
+@test "aw-server unreachable when unit is failed or active-yet-unreachable on user bus -> failure" {
+  setup_aw_unit alice 1 1
+  STUB_CURL_FAIL=1 STUB_USER_UNIT_STATE=failed run_selftest --supervised-user alice
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"[error] aw-server reachable on 127.0.0.1:5600"* ]]
+
+  STUB_CURL_FAIL=1 STUB_USER_UNIT_STATE=active run_selftest --supervised-user alice
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"[error] aw-server reachable on 127.0.0.1:5600"* ]]
+}
+
+@test "aw-server unreachable when linger is missing, wants link is dangling, or one of multiple users lacks linger -> failure" {
+  setup_aw_unit alice 0 0
+  STUB_CURL_FAIL=1 run_selftest --supervised-user alice
+  [ "$status" -eq 1 ]
+
+  # Multi-user mixed: alice has linger, bob does not -> must fail, not warn.
+  : >"${PCT_LINGER_DIR}/alice"
+  STUB_CURL_FAIL=1 run_selftest --supervised-user alice --supervised-user bob
+  [ "$status" -eq 1 ]
+
+  # Dangling wants symlink -> fails closed (SEC-2 / LOGIC-2).
+  ln -sfT ../missing.service "${STUB_AGENT_HOME}/.config/systemd/user/default.target.wants/aw-server.service"
+  STUB_CURL_FAIL=1 run_selftest --supervised-user alice
+  [ "$status" -eq 1 ]
 }
 
 @test "aw-server non-JSON body -> failure" {

@@ -32,6 +32,13 @@ export default defineConfig({
         },
       },
       {
+        test: {
+          name: "service-worker",
+          environment: "node",
+          include: ["tests/service-worker.test.ts"],
+        },
+      },
+      {
         extends: true,
         plugins: [svelteTesting()],
         test: {

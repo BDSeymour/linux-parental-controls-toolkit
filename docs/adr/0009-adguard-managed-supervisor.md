@@ -1,11 +1,11 @@
 # ADR 0009 — AdGuard Home managed mode runs as a child process
 
 - **Status:** Accepted (2026-06-23)
-- **Issue:** [#96](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/96)
+- **Issue:** [#96](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/96)
 - **Phase:** 7 (DNS filtering, optional). Implements the managed-mode supervisor
-  the mode router ([#95](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/95))
+  the mode router ([#95](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/95))
   already forward-declares; the per-client-blocklist work
-  ([#97](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/97))
+  ([#97](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/97))
   consumes the running instance.
 
 ## Context
@@ -81,5 +81,5 @@ child process is the simplest correct answer.
 - The seed-config field set and the binary's CLI flags are modelled from
   upstream AdGuard Home documentation. A live round-trip against the real binary
   needs a container/Docker daemon not available in the scheduled-run sandbox
-  (the [#157](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/157)
+  (the [#157](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/157)
   → #207 posture); it is verified separately.

@@ -1,7 +1,7 @@
 # ADR 0001 — Timezone strategy for daily budget rollover
 
 - **Status:** Accepted (2026-06-16)
-- **Issue:** [#17](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/17)
+- **Issue:** [#17](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/17)
 - **Phase:** 1 (decision); affects Phase 2 (`User` schema and every budget query)
 
 ## Context
@@ -11,7 +11,7 @@ once we pick a timezone. Daily, weekly, and monthly budget windows all
 roll over at a wall-clock boundary, so the answer to "when does *today*
 end" is load-bearing for every budget rollup, burndown view, and
 enforcement decision. The decision touches the `User` schema, so it has
-to land before the Phase 2 schema work ([#48](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/48)).
+to land before the Phase 2 schema work ([#48](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/48)).
 
 Three options were on the table (issue #17):
 
@@ -71,12 +71,12 @@ next window boundary; the behaviour of the in-flight day was left
 unspecified. [ADR 0003](0003-mid-window-timezone-change.md) makes that rule
 explicit (**pin the in-flight window to the timezone in effect when it
 opened**) and implements it in the shared budget-window helper. Tracked in
-[#56](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/56).
+[#56](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/56).
 
 ## Consequences
 
 - **Schema:** `User` gains a nullable `tz` column (IANA name, e.g.
-  `America/New_York`). The Phase 2 schema issue ([#48](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/48))
+  `America/New_York`). The Phase 2 schema issue ([#48](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/48))
   defines it; the policy-model sketch in
   [`architecture.md`](../architecture.md) is updated to match.
 - **Config:** a new `PCT_DEFAULT_TZ` server setting (IANA name) supplies

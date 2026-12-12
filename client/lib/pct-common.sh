@@ -170,14 +170,6 @@ pct_write_file() {
   cat >"$path"
 }
 
-# Recursively give a path to a Linux user (and their login group). Dry-run
-# aware. Used after writing into a supervised user's home as root, so the
-# files end up owned by the user rather than root.
-pct_chown_user() {
-  local user="$1" path="$2"
-  pct_run chown -R "${user}:" "$path"
-}
-
 # Set `KEY = VALUE` in a simple `key = value` config file, replacing an existing
 # (uncommented) assignment in place or appending it, and leaving every other
 # line untouched. Dry-run aware. Used to tune specific keys in an upstream
@@ -220,5 +212,15 @@ pct_file_checksum() {
     sha256sum "$1" | cut -d' ' -f1
   else
     printf 'absent'
+  fi
+}
+
+# Extract a JSON string field's value from stdin, or empty for null/absent.
+# Only suitable for constrained token fields without escaped quotes.
+pct_json_string() {
+  local field="$1" json
+  json="$(cat)"
+  if [[ "$json" =~ \"$field\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
   fi
 }

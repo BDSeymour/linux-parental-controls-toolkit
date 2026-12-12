@@ -2,7 +2,7 @@
 
 Part of the server-hosted `timekpr-next` mirror epic (**#389**), the second
 implementation slice after the config seam
-([#391](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/391),
+([#391](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/391),
 merged) built the `PCT_TIMEKPR_MIRROR` mode + `/data/apt/timekpr` layout.
 ADR: [`0011-server-hosted-upstream-package-mirror.md`](../adr/0011-server-hosted-upstream-package-mirror.md).
 Roadmap: `docs/roadmap.md` → Phase 3.

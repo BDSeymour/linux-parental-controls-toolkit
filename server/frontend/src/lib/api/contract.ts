@@ -27,6 +27,10 @@ export type {
   SetUserPinRequest,
   UserPinStatusResponse,
   AppMeResponse,
+  AppOverallStatus,
+  AppActivityStatus,
+  AppNextTransition,
+  AppStatusResponse,
 } from "../../../../src/api/app/dtos.js";
 export type {
   UserResponse,
@@ -102,6 +106,7 @@ export type {
 export type {
   ClientHealthResponse,
   ComponentHealthDto,
+  ClientCapabilityDto,
   ClientQueueDto,
   QueuedActionSummary,
 } from "../../../../src/api/clients/health-dtos.js";
@@ -129,3 +134,8 @@ export type {
   AdGuardManagedStatusResponse,
   QueueSummaryResponse,
 } from "../../../../src/api/system/dtos.js";
+export type {
+  DnsStatusResponse,
+  DnsBlocklistPreviewResponse,
+  DnsBlocklistApplyResponse,
+} from "../../../../src/api/dns/dtos.js";

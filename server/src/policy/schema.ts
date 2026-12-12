@@ -185,6 +185,18 @@ export const clients = sqliteTable(
      */
     sourceIp: text("source_ip"),
     /**
+     * An admin-chosen SSH target override (#406): the host string the SSH
+     * transport connects to for this client, in preference to the raw
+     * `hostname`. Nullable — `NULL` (the default) keeps the transport targeting
+     * `hostname`, so existing clients are unaffected. Set to a recorded IP (from
+     * `reportedIps` / `sourceIp`) or a typed hostname/IP when the dashboard's
+     * container can't resolve the client's LAN hostname. Resolution is
+     * `ssh_target ?? hostname`, centralised in `sshHostForClient`
+     * (`transport/ssh/facade.ts`) so the transport and the admin-facing
+     * effective-target display never drift.
+     */
+    sshTarget: text("ssh_target"),
+    /**
      * Durable telemetry pull cursor (#382): the `end` of the last window whose
      * `UsageSample` rows were successfully persisted for this client. The
      * Phase-5 pull seeds its in-memory cursor from this on boot and advances
@@ -205,6 +217,38 @@ export const clients = sqliteTable(
      * (pushing an agent update) is the Phase-14 update mechanism.
      */
     updateRequired: integer("update_required", { mode: "boolean" }).notNull().default(false),
+    /**
+     * The post-enrol connectivity verification outcome (#354): a real
+     * server→client SSH round-trip (`POST /api/clients/:id/verify-connection`),
+     * distinct from the passive `last_seen` liveness signal. Enrolment only
+     * proves the client can reach the dashboard; these columns record whether
+     * the *dashboard can reach the client over SSH* — the direction every push,
+     * probe, and telemetry pull uses — so the admin can tell "enrolled but never
+     * verified" from "verified once, currently offline".
+     *
+     * `last_verified_at` is `NULL` until the first verification runs.
+     * `last_verify_reachable` is the boolean verdict of the most recent run.
+     * `last_verify_reason` carries the classified SSH failure cause (#353 —
+     * `dns` / `connection_refused` / `timeout` / `auth` / `handshake` /
+     * `unknown`) when the last run failed, and `NULL` when it succeeded or has
+     * never run. Stored as plain text so the `policy/` layer keeps no dependency
+     * on `transport/`; the write path is the only writer and is typed against
+     * the {@link SshUnreachableReason} enum.
+     */
+    lastVerifiedAt: integer("last_verified_at", { mode: "timestamp" }),
+    lastVerifyReachable: integer("last_verify_reachable", { mode: "boolean" }),
+    lastVerifyReason: text("last_verify_reason"),
+    /**
+     * The capability set the client last advertised in its event-stream `hello`
+     * handshake (ADR 0007 §4, #400), a JSON string array. System-observed, not
+     * admin-editable. `NULL` = the client has never completed a handshake (an
+     * admin-CRUD row, or an enrolled client the bridge hasn't connected from
+     * yet); `[]` = it handshaked advertising no optional primitives (an older
+     * agent). The admin Clients view renders these against
+     * {@link ../events/capabilities.ts CLIENT_CAPABILITY_CATALOG} to grey out
+     * controls a client can't honour.
+     */
+    capabilities: text("capabilities", { mode: "json" }).$type<string[]>(),
   },
   (table) => [
     uniqueIndex("clients_hostname_unique").on(table.hostname),

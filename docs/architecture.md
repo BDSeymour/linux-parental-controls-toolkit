@@ -400,7 +400,7 @@ managed in the admin UI.
 ### Planned integrator: next-digital-wall-calendar
 
 The longer-term goal is API compatibility with
-[next-digital-wall-calendar](https://github.com/BenSeymourODB/next-digital-wall-calendar),
+[next-digital-wall-calendar](https://github.com/BDSeymour/next-digital-wall-calendar),
 a family calendar and chore-tracking app, so that completing a chore or
 calendar event in the calendar app can grant screen-time rewards in the
 parental-controls toolkit. Example flow:
@@ -432,7 +432,12 @@ parental-controls toolkit. Example flow:
 
 - All external traffic enters via `/api/integrations/*`. No side channels.
 - Per-integration tokens are scoped (e.g. `grants:write`,
-  `policy:read`), revocable from the admin UI, and rate-limited per token.
+  `policy:read`), revocable from the admin UI, and rate-limited per token
+  in the integration guard (checked after authentication and before scope):
+  every authenticated response carries `RateLimit-*` headers and over-limit
+  requests fail `429 rate_limited` with `Retry-After` (see
+  [`server-deployment.md`](server-deployment.md) for the
+  `PCT_INTEGRATIONS_RATE_LIMIT_*` tuning knobs).
 - Grant requests are **idempotent by `source_ref`**. The integrator owns
   the dedupe key; the dashboard enforces uniqueness.
 - The `Grant` ledger is immutable: revocations are a separate row, not an
