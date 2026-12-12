@@ -1,13 +1,13 @@
 # ADR 0016 — Per-supervised-user `aw-server` port convention
 
 - **Status:** Proposed (2026-08-24)
-- **Issue:** [#369](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/369)
+- **Issue:** [#369](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/369)
   (the per-(client, user) ActivityWatch health axis this unblocks). Related:
-  [#103](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/103)
+  [#103](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/103)
   (per-user `pct-client-agent` probe — shares the per-user dimensionality),
-  [#88](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/88)
+  [#88](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/88)
   (telemetry normalisation), and the SSH port-forward infra
-  [#86](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/86).
+  [#86](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/86).
 - **Phase:** 5 (ActivityWatch telemetry pull). This is the foundational
   convention Phase-5 multi-user telemetry and the #369 health axis both need;
   it does not, by itself, ship a user-facing feature.
@@ -17,38 +17,23 @@
 `aw-server` is a **per-supervised-user** process (Phase 5 design, #86): each
 supervised Linux account runs its own `systemd --user` `aw-server`, keyed to
 that account's activity. The dashboard reaches it only over an SSH
-loopback port-forward and its REST API (`CLAUDE.md` → license-boundary rule 4).
+loopback port-forward and its REST API.
 
 Today every layer assumes a single, conventional loopback bind of
-`127.0.0.1:5600`:
-
-- **Client install** — `client/install-baseline-tools.sh`
-  (`pct_baseline_configure_activitywatch`) writes each supervised user's
-  `aw-server-rust/config.toml` and `systemd --user` unit with the **same**
-  `--host ${AW_HOST} --port ${AW_PORT}` (`127.0.0.1:5600`) for every user.
-- **Telemetry pull** — `server/src/transport/activitywatch/telemetry.ts` has a
-  single `awPort` (default `5600`).
-- **Health probe** — `server/src/transport/health/components.ts` defines one
-  `activitywatch-rest` probe at `AW_SERVER_PORT = 5600`; the enforcement
-  telemetry consumer notes the same limitation ("the loopback tunnel can't
-  disambiguate several" users).
-
-On a genuinely multi-user client this is broken, not merely incomplete: only
+`127.0.0.1:5600`. On a genuinely multi-user client this is broken: only
 **one** user's `aw-server` can bind `5600`; the others fail to bind. The
-health probe (#323) reports whichever user owns the `5600` bind and is blind to
-the rest, and the telemetry pull can only ever pull that one user's data. There
-is **no distinct, discoverable port to probe or pull per user.**
+health probe reports whichever user owns the `5600` bind and is blind to
+the rest, and the telemetry pull can only ever pull that one user's data.
+There is **no distinct, discoverable port to probe or pull per user.**
 
-The Alpha-1 assumption is one Linux account per child (#185), so the common
-early case has a single supervised user per client and the `:5600` convention is
-correct for it. But the model is explicitly many `UserOnClient` rows per
-`Client` (shared family desktops), and #369 / #103 both need a per-user health
-axis. Standing up any of the three per-user consumers (health, telemetry, the
-Phase-8b agent probe) requires first settling **one** convention for how each
-user's `aw-server` gets a distinct, server-discoverable port, applied
-consistently across install, telemetry, and health. #369 was retracted from an
-earlier implementation run for exactly this reason: the decision has to be made
-before the health axis can be built without inventing a one-off.
+The common early case has a single supervised user per client, but the model
+is explicitly many `UserOnClient` rows per `Client` (shared family desktops),
+and #369 / #103 both need a per-user health axis. Standing up any of the three
+per-user consumers (health, telemetry, the Phase-8b agent probe) requires first
+settling **one** convention for how each user's `aw-server` gets a distinct,
+server-discoverable port. #369 was retracted from an earlier implementation run
+for exactly this reason: the decision has to be made before the health axis can
+be built without inventing a one-off.
 
 This ADR settles that convention. It does not itself change any of the three
 consumers — it is the decision the follow-on implementation issues build on.

@@ -1,11 +1,6 @@
 # Plan — #369 per-(client, user) ActivityWatch health axis
 
-Implementation plan for
-[#369](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/369),
-grounded in **ADR 0016** (`docs/adr/0016-per-user-activitywatch-server-ports.md`),
-which settles the per-supervised-user `aw-server` port convention #369 depends
-on. Do not start the health-axis code until ADR 0016 is Accepted (the port
-scheme is its hard prerequisite — see the issue's retraction note).
+Implementation plan for [#369](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/369), grounded in **ADR 0016** (`docs/adr/0016-per-user-activitywatch-server-ports.md`), which settles the per-supervised-user `aw-server` port convention. Do not start the health-axis code until ADR 0016 is Accepted (the port scheme is its hard prerequisite — see the issue's retraction note).
 
 ## Why this is staged
 
