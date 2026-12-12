@@ -95,7 +95,7 @@ export interface AdGuardManagedDeps {
   /** Spawn the process; defaults to wrapping `node:child_process` `spawn`. */
   spawn?: SpawnManaged;
   /** Delay used for restart backoff + stop escalation; defaults to a real timer. */
-  delay?: (ms: number) => Promise<void>;
+  delay?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Clock for `checkedAt`; defaults to `() => new Date()`. */
   now?: () => Date;
   /** Max consecutive restarts before giving up to `failed`. Defaults to 5. */
@@ -121,11 +121,29 @@ const defaultSpawn: SpawnManaged = (command, args) => {
   };
 };
 
+/** Default timer-backed delay; cancels its `setTimeout` cleanly on `signal` abort. */
+const defaultDelay = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+
 interface ResolvedDeps {
   acquire: (config: AcquireConfig) => Promise<AcquireResult>;
   writeSeedConfig: (configPath: string, options: SeedConfigOptions) => boolean;
   spawn: SpawnManaged;
-  delay: (ms: number) => Promise<void>;
+  delay: (ms: number, signal?: AbortSignal) => Promise<void>;
   now: () => Date;
   maxRestarts: number;
   stableMs: number;
@@ -166,7 +184,7 @@ export class AdGuardManagedSupervisor {
       acquire: deps.acquire ?? acquireAdGuardHome,
       writeSeedConfig: deps.writeSeedConfig ?? writeSeedConfigIfAbsent,
       spawn: deps.spawn ?? defaultSpawn,
-      delay: deps.delay ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+      delay: deps.delay ?? defaultDelay,
       now: deps.now ?? (() => new Date()),
       maxRestarts: deps.maxRestarts ?? 5,
       stableMs: deps.stableMs ?? 60_000,
@@ -245,13 +263,23 @@ export class AdGuardManagedSupervisor {
       return;
     }
 
-    const exited = new Promise<void>((resolve) => this.#exitWaiters.push(resolve));
+    let exitedDone = false;
+    const ac = new AbortController();
+    const exited = new Promise<void>((resolve) =>
+      this.#exitWaiters.push(() => {
+        exitedDone = true;
+        ac.abort();
+        resolve();
+      }),
+    );
     child.kill("SIGTERM");
+    if (exitedDone) return;
 
     let escalated = false;
     await Promise.race([
       exited,
-      this.#deps.delay(this.#deps.stopTimeoutMs).then(() => {
+      this.#deps.delay(this.#deps.stopTimeoutMs, ac.signal).then(() => {
+        if (exitedDone || ac.signal.aborted) return;
         escalated = true;
         child.kill("SIGKILL");
       }),

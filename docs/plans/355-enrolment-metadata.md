@@ -1,6 +1,6 @@
 # Plan — #355: enrolment metadata (friendly name + client addressing capture)
 
-Issue: [#355](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/355)
+Issue: [#355](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/355)
 Roadmap: post-enrol client-identity refinement (composes with the closed
 Clients-view consolidation #305 and the connectivity-verification work).
 

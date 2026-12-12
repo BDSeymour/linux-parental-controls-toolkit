@@ -21,10 +21,14 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   check-gpl-binaries:
     name: No GPL binaries in Docker image
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -56,23 +60,28 @@ jobs:
 
           echo "Scanning image for GPL binaries that must not be bundled..."
 
-          FOUND=$(docker run --rm pct-dashboard:license-check \
-            find /usr /bin /sbin /opt \
+          # Override ENTRYPOINT (docker-entrypoint.sh ignores CMD args and runs
+          # the server forever) and bound execution with `timeout -k 10 60`.
+          # Restrict to `-type f -perm /111` so non-executable JS/YAML assets
+          # under /app do not false-positive while bundled GPL binaries fail.
+          FOUND=$(timeout -k 10 60 docker run --rm --entrypoint sh pct-dashboard:license-check -c '
+            set -e
+            find /usr /usr/local/bin /bin /sbin /opt /app \
+              -type f -perm /111 \
               \( \
-                -name 'ansible' \
-                -o -name 'ansible-*' \
-                -o -name 'ansible_*' \
-                -o -name 'timekpr*' \
-                -o -name 'e2guardian*' \
-                -o -name 'adguardhome' \
-              \) \
-              -type f \
-            2>/dev/null || true)
+                -name "ansible" \
+                -o -name "ansible-*" \
+                -o -name "ansible_*" \
+                -o -name "timekpr*" \
+                -o -name "e2guardian*" \
+                -o -iname "adguardhome*" \
+              \)
+          ')
 
           if [ -n "$FOUND" ]; then
             echo ""
             echo "ERROR: GPL binaries found inside the Docker image:"
-            echo "$FOUND"
+            echo "$FOUND" | sort -u
             echo ""
             echo "These tools must be kept out of the image."
             echo "See docs/licensing-analysis.md for the rules and reasoning."

@@ -1,9 +1,9 @@
 # ADR 0008 — Group-targeted budgets: separate table, full-replace baseline
 
 - **Status:** Accepted (2026-06-22)
-- **Issue:** [#134](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/134)
-  (budget counterpart to [#182](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/182);
-  follow-up to [#124](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/124))
+- **Issue:** [#134](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/134)
+  (budget counterpart to [#182](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/182);
+  follow-up to [#124](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/124))
 - **Phase:** 2
 
 > **Numbering note.** Two ADRs already carry the number 0007
@@ -14,9 +14,9 @@
 
 ## Context
 
-[#124](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/124)
+[#124](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/124)
 introduced the `UserGroup` entity + multi-group membership (PR #181), and
-[#182](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/182)
+[#182](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/182)
 let **schedule/exception rules** target a group with per-user override precedence
 (PR #203, ADR 0007). #134 is the **budget counterpart**: a time `Budget` defined
 once for a group and inherited by members as the baseline, which a member's own

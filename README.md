@@ -12,7 +12,7 @@ e2guardian, AdGuard Home).
 > app, settings loader, Docker image, and CI. Most features in
 > [`docs/roadmap.md`](docs/roadmap.md) are not built yet. See the roadmap for
 > the work breakdown and the
-> [roadmap project](https://github.com/users/BenSeymourODB/projects/2) for
+> [roadmap project](https://github.com/users/BDSeymour/projects/2) for
 > issue-level tracking.
 
 ## Quick start (local development)
@@ -104,7 +104,7 @@ so we don't paint ourselves into a corner:
   first-class so the PWA can land later without refactoring the
   internals. See `docs/roadmap.md` Phase 9.
 - **API compatibility with
-  [next-digital-wall-calendar](https://github.com/BenSeymourODB/next-digital-wall-calendar).**
+  [next-digital-wall-calendar](https://github.com/BDSeymour/next-digital-wall-calendar).**
   A family calendar and chore-tracking app that should be able to grant
   screen-time rewards when chores or calendar events are completed
   ("Alice cleaned her room → +30 min of overall time today",
@@ -212,8 +212,14 @@ server. See [`docs/client-install.md`](docs/client-install.md).
 
 ## Documentation map
 
+Start with the **[how-to guides](docs/how-to/)** for task-oriented walk-throughs
+(enrol a client, define a policy, set up DNS filtering, issue an integration
+token, recover from a backup). The documents below are the design references
+behind them.
+
 | Document | What's in it |
 |---|---|
+| [`docs/how-to/`](docs/how-to/) | Task-oriented how-to guides for running the dashboard. |
 | [`docs/proposed-tech-stack.md`](docs/proposed-tech-stack.md) | The four-layer architecture and the rationale for each tool choice. |
 | [`docs/licensing-analysis.md`](docs/licensing-analysis.md) | License inventory, copyleft analysis, and the process-boundary rules we follow. |
 | [`docs/architecture.md`](docs/architecture.md) | Detailed component / data-flow diagrams and the policy model. |
