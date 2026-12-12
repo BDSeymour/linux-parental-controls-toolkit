@@ -1,0 +1,30 @@
+#!/bin/sh
+# postinst for pct-client (#106). Idempotent POSIX sh.
+set -eu
+
+case "$1" in
+configure)
+	# Must match client/lib/provision-agent-user.sh: pct-agent is also the SSH
+	# principal for remote timekpra, so it needs /bin/bash and a home dir.
+	if ! getent passwd pct-agent >/dev/null 2>&1; then
+		useradd --system --create-home --shell /bin/bash pct-agent
+	fi
+
+	# Skip systemd calls in containers/chroots.
+	if [ -d /run/systemd/system ]; then
+		systemd-tmpfiles --create /usr/lib/tmpfiles.d/pct-client.conf || true
+		systemctl daemon-reload || true
+		# Enable only (install-client.sh writes the enrolment token before starting);
+		# try-restart picks up upgrades if already running without starting fresh installs.
+		systemctl enable pct-client-bridge.service || true
+		systemctl try-restart pct-client-bridge.service || true
+	fi
+	;;
+abort-upgrade | abort-remove | abort-deconfigure) ;;
+*)
+	echo "postinst called with unknown argument \`$1'" >&2
+	exit 1
+	;;
+esac
+
+exit 0
