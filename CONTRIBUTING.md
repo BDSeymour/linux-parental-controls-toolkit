@@ -32,7 +32,7 @@ you build and test here is TypeScript on Node.
 ## First-time setup
 
 ```bash
-git clone https://github.com/BenSeymourODB/linux-parental-controls-toolkit.git
+git clone https://github.com/BDSeymour/linux-parental-controls-toolkit.git
 cd linux-parental-controls-toolkit
 
 # Backend dependencies (the TS pre-commit hooks also run from here)
@@ -182,7 +182,7 @@ From [`CLAUDE.md`](CLAUDE.md) → "Working on this repo":
 - **Develop on a feature branch.** Agents work on the session's designated
   `claude/*` branch; do not push elsewhere without explicit approval.
 - **Track non-trivial work with an issue** on the
-  [roadmap project](https://github.com/users/BenSeymourODB/projects/2).
+  [roadmap project](https://github.com/users/BDSeymour/projects/2).
   Sequencing follows [`docs/roadmap.md`](docs/roadmap.md) by phase.
 - **Keep PRs small and focused** on one milestone item at a time.
 - **Justify new dependencies.** A new dependency needs a sentence in the PR

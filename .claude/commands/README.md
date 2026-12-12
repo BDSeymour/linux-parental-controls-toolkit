@@ -2,7 +2,7 @@
 
 Slash commands for working on this repository, invoked as `/<name>` from
 Claude Code. They were adapted from the workflow commands in the
-sibling [`next-digital-wall-calendar`](https://github.com/BenSeymourODB/next-digital-wall-calendar)
+sibling [`next-digital-wall-calendar`](https://github.com/BDSeymour/next-digital-wall-calendar)
 repo and rewritten for this project's stack (TypeScript / Fastify / SQLite,
 a roadmap-phase workflow, and the strict license boundaries described in
 `CLAUDE.md`).
@@ -34,7 +34,7 @@ deliberately bounded tamper-resistance posture.
   the `gh` CLI locally. The commands are written to work either way.
 - **Sequencing:** roadmap phase (`docs/roadmap.md`) + `phase-N` issue labels
   + GitHub "Blocked by" links are the source of truth. The
-  [roadmap project board](https://github.com/users/BenSeymourODB/projects/2)
+  [roadmap project board](https://github.com/users/BDSeymour/projects/2)
   is the visual tracker; `/implement-issue` discovers any project field IDs
   at runtime rather than hardcoding them.
 - **Plans:** `/implement-issue` looks for a matching plan in `.claude/plans/`

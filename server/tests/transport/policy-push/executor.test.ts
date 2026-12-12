@@ -21,6 +21,7 @@ import {
   createSchedule,
   createUser,
   createUserGroup,
+  deleteUser,
   upsertLink,
 } from "../../../src/policy/repository.js";
 import { clients } from "../../../src/policy/schema.js";
@@ -363,6 +364,59 @@ describe("createPolicyPushExecutor", () => {
       const executor = linuxExecutor({ db, defaultTz: "UTC", buildClient: build });
 
       await executor(unlinkAction(9999, userId));
+      expect(build).not.toHaveBeenCalled();
+    });
+
+    it("unmanages a deleted user using the captured osUsername and clears userId for audit FK safety", async () => {
+      const { userId, clientId } = setup();
+      deleteUser(db, userId);
+
+      const rec = recordingClient();
+      const executor = linuxExecutor({
+        db,
+        defaultTz: "UTC",
+        buildClient: (t) => {
+          rec.built = t;
+          return rec.client;
+        },
+      });
+
+      await executor({
+        clientId,
+        coalesceKey: `user:${userId}`,
+        kind: "policy.push",
+        payload: {
+          userId,
+          reason: "user.deleted",
+          detail: { osUsername: "alice", osUserRef: "1001" },
+        },
+      });
+
+      expect(rec.built).toMatchObject({
+        username: "alice",
+        userId: null,
+        reason: "user.deleted",
+      });
+      expect(rec.calls).toEqual([
+        "setTimeLimits:86400,86400,86400,86400,86400,86400,86400",
+        "setTimeLimitWeek:604800",
+        "setTimeLimitMonth:2678400",
+        "setWeeklyAllowedHours:7",
+      ]);
+    });
+
+    it("is a no-op when user.deleted carries no usable osUsername", async () => {
+      const { userId, clientId } = setup();
+      deleteUser(db, userId);
+      const build = vi.fn();
+      const executor = linuxExecutor({ db, defaultTz: "UTC", buildClient: build });
+
+      await executor({
+        clientId,
+        coalesceKey: `user:${userId}`,
+        kind: "policy.push",
+        payload: { userId, reason: "user.deleted", detail: {} },
+      });
       expect(build).not.toHaveBeenCalled();
     });
   });

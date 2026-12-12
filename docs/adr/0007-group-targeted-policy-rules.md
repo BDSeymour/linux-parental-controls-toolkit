@@ -1,13 +1,13 @@
 # ADR 0007 — Group-targeted policy rules: separate tables
 
 - **Status:** Accepted (2026-06-19)
-- **Issue:** [#182](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/182)
-  (follow-up to [#124](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/124))
+- **Issue:** [#182](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/182)
+  (follow-up to [#124](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/124))
 - **Phase:** 2
 
 ## Context
 
-[#124](https://github.com/BenSeymourODB/linux-parental-controls-toolkit/issues/124)
+[#124](https://github.com/BDSeymour/linux-parental-controls-toolkit/issues/124)
 introduced the `UserGroup` entity, many-to-many membership, and `/api/user-groups`
 CRUD (PR #181) — "set bedtime for all the kids once". The remaining half is
 letting policy *rules* target a group and resolving them with per-user override

@@ -62,6 +62,13 @@ AW_PREFIX="${AW_PREFIX:-/opt/activitywatch}"
 AW_HOST="${AW_HOST:-127.0.0.1}"
 AW_PORT="${AW_PORT:-5600}"
 
+# Set to 1 by pct_baseline_install_activitywatch when it replaces a *different*
+# previously-installed AW version (a genuine upgrade). The configure step reads
+# it to decide whether the running per-user units need a restart to pick up the
+# new binaries. A first install (no prior version) and a same-version no-op
+# re-run both leave it 0 — see #347.
+PCT_AW_VERSION_CHANGED=0
+
 # timekpr-next now ships in the Debian/Ubuntu repositories, so by default we
 # install it straight from the distro (a plain `apt-get install timekpr-next`,
 # no external repository). The upstream PPA is kept as an opt-in fallback for
@@ -69,6 +76,28 @@ AW_PORT="${AW_PORT:-5600}"
 # to add it. We avoid the PPA by default because its add-apt-repository path has
 # proven flaky (the Launchpad lookup's fixed ~10s timeout fails on slow links).
 PCT_TIMEKPR_USE_PPA="${PCT_TIMEKPR_USE_PPA:-0}"
+
+# Server-hosted timekpr-next mirror (#394, epic #389): when PCT_TIMEKPR_MIRROR_URL
+# (or PCT_TIMEKPR_MIRROR_PROBE_URL from install-client.sh) is set, probe
+# <url>/manifest.json and install the cached .deb over the LAN instead of
+# hitting Launchpad. Set PCT_TIMEKPR_MIRROR_URL=none|disabled|0 to opt out.
+PCT_TIMEKPR_MIRROR_URL="${PCT_TIMEKPR_MIRROR_URL:-}"
+PCT_TIMEKPR_MIRROR_PROBE_URL="${PCT_TIMEKPR_MIRROR_PROBE_URL:-}"
+PCT_TIMEKPR_MIRROR_REQUIRE_SHA256="${PCT_TIMEKPR_MIRROR_REQUIRE_SHA256:-0}"
+PCT_MIRROR_FETCH_TIMEOUT="${PCT_MIRROR_FETCH_TIMEOUT:-30}"
+PCT_CURL="${PCT_CURL:-curl}"
+PCT_APT_GET="${PCT_APT_GET:-apt-get}"
+PCT_DPKG_QUERY="${PCT_DPKG_QUERY:-dpkg-query}"
+PCT_DPKG_DEB="${PCT_DPKG_DEB:-dpkg-deb}"
+
+PCT_TIMEKPR_MIRROR_ACTIVE=0
+PCT_TIMEKPR_MIRROR_ACTIVE_URL=""
+PCT_TIMEKPR_MIRROR_PKG=""
+PCT_TIMEKPR_MIRROR_VER=""
+PCT_TIMEKPR_MIRROR_FILE=""
+PCT_TIMEKPR_MIRROR_SHA256=""
+PCT_TIMEKPR_MIRROR_INSTALLED_PKG=""
+PCT_TIMEKPR_MIRROR_INSTALLED_VER=""
 
 # Timekpr-nExT upstream PPA (Ubuntu/Mint), used only when PCT_TIMEKPR_USE_PPA=1.
 # We add it ourselves rather than via `add-apt-repository`, whose Launchpad
@@ -140,9 +169,18 @@ E2G_PCT_DIR="${E2G_PCT_DIR:-${E2G_DIR}/pct.d}"
 # named to match self-test.sh's PCT_SSHD_SERVICE so the two stay in lockstep.
 PCT_SSHD_SERVICE="${PCT_SSHD_SERVICE:-ssh.service}"
 
-# The systemctl binary, overridable so the bats suite can point it at a recorder
-# stub and assert which units get (re)started without a live systemd.
+# The systemctl, loginctl, and sudo binaries, overridable so the bats suite can
+# point them at recorder stubs without root or a live systemd.
 PCT_SYSTEMCTL="${PCT_SYSTEMCTL:-systemctl}"
+PCT_LOGINCTL="${PCT_LOGINCTL:-loginctl}"
+PCT_SUDO="${PCT_SUDO:-sudo}"
+
+# Per-user systemd runtime directory root and wait knobs for the user bus after
+# `loginctl enable-linger` (overridable so bats tests can exercise both the
+# active-bus and no-bus-yet paths without sleeping or touching /run/user).
+PCT_RUN_USER_DIR="${PCT_RUN_USER_DIR:-/run/user}"
+PCT_USER_BUS_WAIT_ATTEMPTS="${PCT_USER_BUS_WAIT_ATTEMPTS:-5}"
+PCT_USER_BUS_WAIT_DELAY="${PCT_USER_BUS_WAIT_DELAY:-1}"
 
 # Restart/reload a system unit to APPLY a config change, but only when the config
 # actually changed across this run. `before` is a pct_file_checksum captured
@@ -173,7 +211,169 @@ pct_apply_change() {
   "$PCT_SYSTEMCTL" "$action" "$unit"
 }
 
-# --- step: apt repositories ------------------------------------------------
+# --- step: apt repositories & server mirror --------------------------------
+
+pct_mirror_valid_url() {
+  local re='^https?://[^[:space:]"'\''<>?#@[:cntrl:]]+$'
+  [[ "$1" =~ $re ]]
+}
+
+pct_mirror_is_opted_out() {
+  case "${1:-}" in
+  none | disabled | 0 | false | no) return 0 ;;
+  *) return 1 ;;
+  esac
+}
+
+# Validate package, version, .deb basename, and optional sha256 against strict allowlists.
+pct_mirror_validate_fields() {
+  local pkg="$1" ver="$2" name="$3" sha256="${4:-}"
+  local ver_re='^[A-Za-z0-9._+~:-]{1,64}$'
+  local file_re='^[A-Za-z0-9][A-Za-z0-9._+~-]*\.deb$'
+  local sha_re='^[0-9a-fA-F]{64}$'
+  case "$pkg" in
+  timekpr-next | timekpr-next-beta) ;;
+  *)
+    pct_err "timekpr mirror has invalid package '${pkg}'"
+    return 1
+    ;;
+  esac
+  [[ "$ver" =~ $ver_re ]] || {
+    pct_err "timekpr mirror has invalid version '${ver}'"
+    return 1
+  }
+  { [[ "$name" =~ $file_re ]] && [[ "$name" != *".."* ]] && [[ "$name" == "${pkg}_"* ]]; } || {
+    pct_err "timekpr mirror has unsafe filename '${name}'"
+    return 1
+  }
+  if [ -n "$sha256" ] && [[ ! "$sha256" =~ $sha_re ]]; then
+    pct_err "timekpr mirror has invalid sha256"
+    return 1
+  fi
+}
+
+pct_mirror_activate() {
+  PCT_TIMEKPR_MIRROR_ACTIVE=1
+  PCT_TIMEKPR_MIRROR_ACTIVE_URL="$1"
+  pct_ok "Timekpr-nExT mirror active at ${1} (${PCT_TIMEKPR_MIRROR_PKG} ${PCT_TIMEKPR_MIRROR_VER}); skipping Launchpad PPA"
+}
+
+# Parse and validate a mirror manifest JSON payload ({package,version,filename,sha256?}).
+pct_baseline_parse_mirror_manifest() {
+  local json="$1"
+  local pkg ver file sha256 sha_re='\"sha256\"[[:space:]]*:[[:space:]]*([^,[:space:]\}]+)'
+  pkg="$(printf '%s' "$json" | pct_json_string package)"
+  ver="$(printf '%s' "$json" | pct_json_string version)"
+  file="$(printf '%s' "$json" | pct_json_string filename)"
+  sha256="$(printf '%s' "$json" | pct_json_string sha256)"
+  if [[ "$json" =~ $sha_re ]] && [ "${BASH_REMATCH[1]}" != "null" ] && [ -z "$sha256" ]; then
+    pct_err "timekpr mirror has invalid sha256"
+    return 1
+  fi
+  if [ -z "$sha256" ] && pct_is_true "$PCT_TIMEKPR_MIRROR_REQUIRE_SHA256"; then
+    pct_err "timekpr mirror manifest omitted required sha256"
+    return 1
+  fi
+
+  pct_mirror_validate_fields "$pkg" "$ver" "$file" "$sha256" || return 1
+
+  PCT_TIMEKPR_MIRROR_PKG="$pkg"
+  PCT_TIMEKPR_MIRROR_VER="$ver"
+  PCT_TIMEKPR_MIRROR_FILE="$file"
+  PCT_TIMEKPR_MIRROR_SHA256="$(printf '%s' "$sha256" | tr '[:upper:]' '[:lower:]')"
+}
+
+# Probe <mirror>/manifest.json. On 200 with a valid manifest, activates the
+# mirror path so Launchpad PPA setup and distro timekpr-next are skipped. On
+# 404/503/unreachable/unset (or bad 200 on implicit probe), falls back cleanly.
+pct_baseline_probe_timekpr_mirror() {
+  PCT_TIMEKPR_MIRROR_ACTIVE=0
+  PCT_TIMEKPR_MIRROR_ACTIVE_URL=""
+  PCT_TIMEKPR_MIRROR_PKG=""
+  PCT_TIMEKPR_MIRROR_VER=""
+  PCT_TIMEKPR_MIRROR_FILE=""
+  PCT_TIMEKPR_MIRROR_SHA256=""
+
+  local mirror_url="" explicit=0
+  if pct_mirror_is_opted_out "${PCT_TIMEKPR_MIRROR_URL:-}"; then
+    pct_log "Timekpr-nExT mirror disabled via PCT_TIMEKPR_MIRROR_URL=${PCT_TIMEKPR_MIRROR_URL}"
+    return 0
+  elif [ -n "${PCT_TIMEKPR_MIRROR_URL:-}" ]; then
+    mirror_url="${PCT_TIMEKPR_MIRROR_URL%/}"
+    explicit=1
+  elif [ -n "${PCT_TIMEKPR_MIRROR_PROBE_URL:-}" ]; then
+    mirror_url="${PCT_TIMEKPR_MIRROR_PROBE_URL%/}"
+    explicit=0
+  else
+    return 0
+  fi
+
+  if ! pct_mirror_valid_url "$mirror_url"; then
+    pct_err "invalid timekpr mirror URL '${mirror_url}' (must be http:// or https:// without query/fragment/userinfo)"
+    return 1
+  fi
+
+  local manifest_url="${mirror_url}/manifest.json"
+  if pct_is_dry_run; then
+    printf '%s %s\n' "$PCT_DRYRUN_PREFIX" \
+      "${PCT_CURL} --silent --show-error --max-time ${PCT_MIRROR_FETCH_TIMEOUT} -- ${manifest_url}" >&2
+    local fake="${PCT_FAKE_MIRROR_MANIFEST:-}"
+    if [ "$fake" = "404" ] || [ "$fake" = "503" ] || [ "$fake" = "disabled" ]; then
+      pct_log "no cached timekpr mirror at ${manifest_url} (HTTP ${fake}); falling back to distro/PPA"
+      return 0
+    fi
+    if [ -z "$fake" ]; then
+      if [ "$explicit" -eq 0 ]; then
+        pct_log "probed ${manifest_url} (uses server mirror if cached, else falls back to distro/PPA)"
+        return 0
+      fi
+      fake='{"package":"timekpr-next","version":"0.5.5","filename":"timekpr-next_0.5.5_all.deb"}'
+    fi
+    if ! pct_baseline_parse_mirror_manifest "$fake"; then
+      [ "$explicit" -eq 0 ] && {
+        pct_warn "invalid timekpr mirror manifest at ${manifest_url}; falling back to distro/PPA"
+        return 0
+      }
+      return 1
+    fi
+    pct_mirror_activate "$mirror_url"
+    return 0
+  fi
+
+  local body_file http rc=0 manifest_json=""
+  body_file="$(mktemp)"
+  http="$("$PCT_CURL" --silent --show-error \
+    --max-time "$PCT_MIRROR_FETCH_TIMEOUT" \
+    --output "$body_file" \
+    --write-out '%{http_code}' \
+    -- "$manifest_url")" || rc=$?
+  manifest_json="$(cat "$body_file" 2>/dev/null || true)"
+  rm -f "$body_file"
+
+  if [ "$rc" -ne 0 ]; then
+    pct_warn "could not reach timekpr mirror at ${manifest_url} (curl exit ${rc}); falling back to distro/PPA"
+    return 0
+  fi
+
+  case "$http" in
+  200)
+    if ! pct_baseline_parse_mirror_manifest "$manifest_json"; then
+      if [ "$explicit" -eq 0 ]; then
+        pct_warn "invalid timekpr mirror manifest at ${manifest_url}; falling back to distro/PPA"
+        return 0
+      fi
+      return 1
+    fi
+    pct_mirror_activate "$mirror_url"
+    ;;
+  404 | 503)
+    pct_log "no cached timekpr mirror at ${manifest_url} (HTTP ${http}); falling back to distro/PPA"
+    ;;
+  *)
+    pct_warn "timekpr mirror ${manifest_url} returned HTTP ${http}; falling back to distro/PPA"
+    ;;
+  esac
+}
 
 # Resolve the Ubuntu series (apt "Suite") the PPA is consumed for. Mint reports
 # its Ubuntu base in UBUNTU_CODENAME (e.g. jammy); plain Ubuntu uses
@@ -270,16 +470,19 @@ EOF
 
 pct_baseline_add_repositories() {
   pct_step "Add upstream package repositories"
-  # timekpr-next: default to the distribution's own repositories (no external
-  # repo). The PPA is opt-in for older releases that don't carry the package.
-  if ! pct_is_true "$PCT_TIMEKPR_USE_PPA"; then
+  pct_baseline_probe_timekpr_mirror
+  # timekpr-next: prefer the server-hosted mirror when active, else distro (or
+  # opt-in PPA). Skipping the PPA here keeps Launchpad off the critical path.
+  if [ "${PCT_TIMEKPR_MIRROR_ACTIVE:-0}" = "1" ]; then
+    :
+  elif ! pct_is_true "$PCT_TIMEKPR_USE_PPA"; then
     pct_ok "Installing timekpr-next from the distribution repositories (no PPA); set PCT_TIMEKPR_USE_PPA=1 to add ${TIMEKPR_PPA} on a release that lacks it"
   elif compgen -G "$TIMEKPR_PPA_LIST_GLOB" >/dev/null 2>&1 || [ -f "$TIMEKPR_PPA_SOURCES" ]; then
     pct_ok "Timekpr-nExT PPA already present"
   else
     pct_baseline_add_timekpr_ppa
   fi
-  pct_retry apt-get update -q
+  pct_retry "$PCT_APT_GET" update -q
   # ActivityWatch is an upstream release bundle (handled below); e2guardian
   # ships in the distro repositories — no extra repo needed for either.
 }
@@ -288,7 +491,106 @@ pct_baseline_add_repositories() {
 
 # True if a .deb package is already installed.
 pct_pkg_installed() {
-  dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"
+  local status
+  # shellcheck disable=SC2016  # '${Status}' is a dpkg-query format placeholder.
+  status="$("$PCT_DPKG_QUERY" -W -f='${Status}' "$1" 2>/dev/null || true)"
+  [[ "$status" == *"install ok installed"* ]]
+}
+
+# True if a .deb package is installed at the exact version.
+pct_pkg_version_installed() {
+  local pkg="$1" want_ver="$2" out
+  # shellcheck disable=SC2016  # '${Status}'/'${Version}' are dpkg-query placeholders.
+  out="$("$PCT_DPKG_QUERY" -W -f='${Status}\t${Version}' "$pkg" 2>/dev/null || true)"
+  [[ "$out" == *"install ok installed"$'\t'"${want_ver}" ]]
+}
+
+pct_mirror_mark_installed() {
+  # shellcheck disable=SC2034  # Read by install-client.sh after sourcing this module.
+  PCT_TIMEKPR_MIRROR_INSTALLED_PKG="$1"
+  # shellcheck disable=SC2034
+  PCT_TIMEKPR_MIRROR_INSTALLED_VER="$2"
+}
+
+pct_mirror_install_staged() {
+  local tmp_dir="$1" deb_url="$2" pkg="$3" ver="$4" filename="$5" sha256="$6"
+  local deb_path="${tmp_dir}/${filename}"
+
+  pct_log "Downloading ${pkg} ${ver} from ${deb_url}"
+  pct_retry "$PCT_CURL" --fail --silent --show-error \
+    --max-time "$PCT_MIRROR_FETCH_TIMEOUT" \
+    --output "$deb_path" \
+    -- "$deb_url" || {
+    pct_err "failed to download ${deb_url}"
+    return 1
+  }
+  if [ ! -s "$deb_path" ]; then
+    pct_err "downloaded mirror package ${deb_path} is empty"
+    return 1
+  fi
+  if [ -n "$sha256" ]; then
+    pct_log "Verifying SHA-256 of ${filename}"
+    printf '%s  %s\n' "$sha256" "$deb_path" | sha256sum --check --status || {
+      pct_err "SHA-256 verification failed for ${filename}"
+      return 1
+    }
+  else
+    [[ "$deb_url" == http://* ]] && pct_warn "installing ${filename} over plain HTTP without sha256 verification"
+    if [ "$(head -c 7 "$deb_path" 2>/dev/null || true)" != '!<arch>' ] ||
+      { command -v "$PCT_DPKG_DEB" >/dev/null 2>&1 && ! "$PCT_DPKG_DEB" --info "$deb_path" >/dev/null 2>&1; }; then
+      pct_err "downloaded mirror file ${filename} is not a valid Debian package"
+      return 1
+    fi
+  fi
+
+  pct_log "Installing ${pkg} ${ver} from local mirror package"
+  pct_retry env DEBIAN_FRONTEND=noninteractive "$PCT_APT_GET" install -y --no-install-recommends "$deb_path"
+}
+
+# Download a mirror .deb into a private root-owned mktemp dir, verify sha256
+# (or .deb structure when sha256 is absent per #438), and install via apt-get.
+pct_baseline_install_timekpr_deb() {
+  local mirror_url="$1" pkg="$2" ver="$3" filename="$4" sha256="${5:-}"
+  pct_mirror_valid_url "$mirror_url" || {
+    pct_err "invalid timekpr mirror URL '${mirror_url}'"
+    return 1
+  }
+  pct_mirror_validate_fields "$pkg" "$ver" "$filename" "$sha256" || return 1
+  if [ -z "$sha256" ] && pct_is_true "$PCT_TIMEKPR_MIRROR_REQUIRE_SHA256"; then
+    pct_err "timekpr mirror manifest omitted required sha256"
+    return 1
+  fi
+
+  if pct_pkg_version_installed "$pkg" "$ver"; then
+    pct_ok "${pkg} ${ver} already installed (matches mirror)"
+    pct_mirror_mark_installed "$pkg" "$ver"
+    return 0
+  fi
+
+  local deb_url="${mirror_url%/}/${filename}"
+  if pct_is_dry_run; then
+    local dry_deb="/tmp/pct-timekpr-mirror.XXXXXX/${filename}"
+    printf '%s %s\n' "$PCT_DRYRUN_PREFIX" "mktemp -d (private mirror staging dir)" >&2
+    printf '%s %s\n' "$PCT_DRYRUN_PREFIX" \
+      "${PCT_CURL} --fail --silent --show-error --max-time ${PCT_MIRROR_FETCH_TIMEOUT} --output ${dry_deb} -- ${deb_url}" >&2
+    if [ -n "$sha256" ]; then
+      printf '%s %s\n' "$PCT_DRYRUN_PREFIX" "echo ${sha256}  ${dry_deb} | sha256sum --check --status" >&2
+    fi
+    printf '%s %s\n' "$PCT_DRYRUN_PREFIX" \
+      "env DEBIAN_FRONTEND=noninteractive ${PCT_APT_GET} install -y --no-install-recommends ${dry_deb}" >&2
+    pct_mirror_mark_installed "$pkg" "$ver"
+    return 0
+  fi
+
+  local tmp_dir rc=0
+  tmp_dir="$(mktemp -d)"
+  chmod 0700 "$tmp_dir"
+  pct_mirror_install_staged "$tmp_dir" "$deb_url" "$pkg" "$ver" "$filename" "$sha256" || rc=$?
+  rm -rf "$tmp_dir"
+  [ "$rc" -eq 0 ] || return "$rc"
+
+  pct_mirror_mark_installed "$pkg" "$ver"
+  pct_ok "${pkg} ${ver} installed from mirror"
 }
 
 pct_baseline_install_packages() {
@@ -298,8 +600,19 @@ pct_baseline_install_packages() {
   # the dashboard connects to (as pct-agent) for policy pushes, health probes,
   # and the telemetry tunnel. Fresh Linux Mint does not ship openssh-server by
   # default — without it the dashboard can never reach this client.
-  local pkg want=()
-  for pkg in timekpr-next e2guardian openssh-server curl unzip; do
+  local pkg want=() pkgs=()
+  if [ "${PCT_TIMEKPR_MIRROR_ACTIVE:-0}" = "1" ]; then
+    pct_baseline_install_timekpr_deb \
+      "$PCT_TIMEKPR_MIRROR_ACTIVE_URL" \
+      "$PCT_TIMEKPR_MIRROR_PKG" \
+      "$PCT_TIMEKPR_MIRROR_VER" \
+      "$PCT_TIMEKPR_MIRROR_FILE" \
+      "$PCT_TIMEKPR_MIRROR_SHA256"
+    pkgs=(e2guardian openssh-server curl unzip)
+  else
+    pkgs=(timekpr-next e2guardian openssh-server curl unzip)
+  fi
+  for pkg in "${pkgs[@]}"; do
     if pct_pkg_installed "$pkg"; then
       pct_ok "${pkg} already installed"
     else
@@ -313,7 +626,7 @@ pct_baseline_install_packages() {
   pct_log "Installing: ${want[*]}"
   # Network-dependent (downloads packages from the mirrors); retry on a
   # transient fetch failure rather than aborting the enrolment.
-  pct_retry env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${want[@]}"
+  pct_retry env DEBIAN_FRONTEND=noninteractive "$PCT_APT_GET" install -y --no-install-recommends "${want[@]}"
 }
 
 # --- step: SSH daemon ------------------------------------------------------
@@ -334,11 +647,24 @@ pct_baseline_configure_sshd() {
 # --- step: ActivityWatch upstream bundle -----------------------------------
 
 pct_baseline_install_activitywatch() {
+  PCT_AW_VERSION_CHANGED=0
   pct_step "Install ActivityWatch ${AW_VERSION} (upstream release bundle)"
   local stamp="${AW_PREFIX}/.pct-aw-version"
-  if [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$AW_VERSION" ]; then
+  local prev=""
+  [ -f "$stamp" ] && prev="$(cat "$stamp" 2>/dev/null || true)"
+  if [ "$prev" = "$AW_VERSION" ]; then
     pct_ok "ActivityWatch ${AW_VERSION} already installed at ${AW_PREFIX}"
     return 0
+  fi
+
+  # A *different* previously-installed version means this is an upgrade: the new
+  # binaries land at ${AW_PREFIX} but the running per-user units still execute the
+  # old ones until restarted. Signal the configure step to bounce them (#347). A
+  # first install (no prior version) does not need this — its units are freshly
+  # enabled and start clean on the user's next login.
+  if [ -n "$prev" ]; then
+    PCT_AW_VERSION_CHANGED=1
+    pct_log "ActivityWatch upgrade detected (${prev} -> ${AW_VERSION})"
   fi
 
   # The pinned upstream bundle is x86_64-only; fail loudly rather than 404 on a
@@ -418,20 +744,151 @@ pct_baseline_configure_timekpr() {
   fi
 }
 
+# --- unprivileged per-user home file helpers (#351 parity) ------------------
+#
+# Never write as root into a supervised user's `$HOME` or run root `chown -R`:
+# drop privileges via `sudo -u "$user"` (when `$user` is non-empty), normalize
+# `$home` and reject symlinks at `$home` and every component down to the target,
+# then publish atomically (`mktemp` + `mv -Tf` or `ln -sfT`).
+pct_run_user_path_op() {
+  local user="$1" mode="$2" check_path="$3" home="$4"
+  shift 4
+
+  local helper
+  IFS= read -r -d '' helper <<'PCT_USER_PATH_OP_EOF' || true
+set -euo pipefail
+mode="$1"
+check_path="$2"
+base="$3"
+shift 3
+
+while [ "${#base}" -gt 1 ] && [[ "$base" == */ ]]; do
+  base="${base%/}"
+done
+if [ -n "$base" ]; then
+  if [ -L "$base" ]; then
+    printf 'pct: [error] refusing to follow symlink: %s\n' "$base" >&2
+    exit 1
+  fi
+  if [[ "$check_path" == "${base}/"* ]]; then
+    rel="${check_path#"${base}/"}"
+    cur="$base"
+    IFS=/ read -ra parts <<<"$rel"
+    for part in "${parts[@]}"; do
+      [ -n "$part" ] || continue
+      cur="${cur}/${part}"
+      if [ -L "$cur" ]; then
+        printf 'pct: [error] refusing to follow symlink: %s\n' "$cur" >&2
+        exit 1
+      fi
+    done
+  fi
+fi
+parent="$(dirname "$check_path")"
+if [ -L "$parent" ]; then
+  printf 'pct: [error] refusing to follow symlink: %s\n' "$parent" >&2
+  exit 1
+fi
+if [ -L "$check_path" ]; then
+  printf 'pct: [error] refusing to follow symlink: %s\n' "$check_path" >&2
+  exit 1
+fi
+
+case "$mode" in
+write)
+  mkdir -p "$parent"
+  tmp="$(mktemp "${parent}/.pct-tmp.XXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
+  cat >"$tmp"
+  chmod 0644 "$tmp"
+  mv -Tf "$tmp" "$check_path"
+  trap - EXIT
+  ;;
+symlink)
+  link_path="$1"
+  target="$2"
+  mkdir -p "$check_path"
+  ln -sfT "$target" "$link_path"
+  ;;
+*)
+  printf 'pct: [error] unknown user path op: %s\n' "$mode" >&2
+  exit 2
+  ;;
+esac
+PCT_USER_PATH_OP_EOF
+
+  if [ -n "$user" ]; then
+    "$PCT_SUDO" -u "$user" -- bash -c "$helper" _ "$mode" "$check_path" "$home" "$@"
+  else
+    bash -c "$helper" _ "$mode" "$check_path" "$home" "$@"
+  fi
+}
+
+pct_write_user_file() {
+  local user="$1" dest="$2" home="${3:-}"
+  if pct_is_dry_run; then
+    if [ -n "$user" ]; then
+      printf '%s %s -u %s write %s\n' "$PCT_DRYRUN_PREFIX" "$PCT_SUDO" "$user" "$dest" >&2
+    else
+      printf '%s write %s\n' "$PCT_DRYRUN_PREFIX" "$dest" >&2
+    fi
+    cat >/dev/null
+    return 0
+  fi
+  pct_run_user_path_op "$user" write "$dest" "$home"
+}
+
+# Create `default.target.wants/<svc>.service -> ../<svc>.service` as `$user`
+# when no systemd --user bus is available yet (fresh user not logged in).
+pct_aw_enable_unit_symlink() {
+  local user="$1" home="$2" svc="$3"
+  local wants_dir="${home}/.config/systemd/user/default.target.wants"
+  local link_path="${wants_dir}/${svc}.service"
+  local target="../${svc}.service"
+
+  if pct_is_dry_run; then
+    printf '%s %s -u %s ln -sfT %s %s\n' \
+      "$PCT_DRYRUN_PREFIX" "$PCT_SUDO" "$user" "$target" "$link_path" >&2
+    return 0
+  fi
+  pct_run_user_path_op "$user" symlink "$wants_dir" "$home" "$link_path" "$target"
+}
+
+# Wait briefly for a user's systemd runtime D-Bus socket to appear after
+# `loginctl enable-linger` triggers `user@<uid>.service`. Returns 0 if the
+# socket exists, 1 otherwise.
+pct_wait_for_user_bus() {
+  local bus="$1"
+  local attempts="${PCT_USER_BUS_WAIT_ATTEMPTS:-5}"
+  local delay="${PCT_USER_BUS_WAIT_DELAY:-1}"
+  local i=0
+  while [ ! -S "$bus" ] && [ "$i" -lt "$attempts" ]; do
+    sleep "$delay"
+    i=$((i + 1))
+  done
+  [ -S "$bus" ]
+}
+
 # --- step: Timekpr-nExT client indicator autostart (per supervised user) ----
 
-# Copy the package's client-indicator autostart entry to `dest`, forcing it
+# Render the package's client-indicator autostart entry to stdout, forcing it
 # enabled (stripping any Hidden / X-GNOME-Autostart-enabled lines and appending
-# the enabled forms). Factored out so it is unit-testable without resolving a
-# real user's home. Copying the package's own .desktop keeps its `Exec` correct
-# across upgrades; the force-enable defends against a stale per-user override.
+# the enabled forms).
+pct_timekpr_render_user_autostart() {
+  local src="$1"
+  grep -viE '^[[:space:]]*(Hidden|X-GNOME-Autostart-enabled)[[:space:]]*=' "$src" || true
+  printf 'Hidden=false\nX-GNOME-Autostart-enabled=true\n'
+}
+
+# Copy the package's client-indicator autostart entry to `dest`, forcing it
+# enabled and writing unprivileged as `user` (when supplied) so root never
+# follows a child-planted symlink inside `$HOME`. Factored out so it is
+# unit-testable without resolving a real user's home. Copying the package's own
+# .desktop keeps its `Exec` correct across upgrades; the force-enable defends
+# against a stale per-user override.
 pct_timekpr_write_user_autostart() {
-  local src="$1" dest="$2"
-  mkdir -p "$(dirname "$dest")"
-  {
-    grep -viE '^[[:space:]]*(Hidden|X-GNOME-Autostart-enabled)[[:space:]]*=' "$src" || true
-    printf 'Hidden=false\nX-GNOME-Autostart-enabled=true\n'
-  } >"$dest"
+  local src="$1" dest="$2" user="${3:-}" home="${4:-}"
+  pct_timekpr_render_user_autostart "$src" | pct_write_user_file "$user" "$dest" "$home"
 }
 
 pct_baseline_configure_timekpr_client() {
@@ -457,8 +914,7 @@ pct_baseline_configure_timekpr_client() {
       pct_warn "no system autostart entry ${PCT_TIMEKPR_AUTOSTART_SRC}; is timekpr-next installed? the time-left indicator may not appear for ${user}"
       continue
     fi
-    pct_timekpr_write_user_autostart "$PCT_TIMEKPR_AUTOSTART_SRC" "$dest"
-    pct_chown_user "$user" "${home}/.config/autostart"
+    pct_timekpr_write_user_autostart "$PCT_TIMEKPR_AUTOSTART_SRC" "$dest" "$user" "$home"
   done
 }
 
@@ -466,18 +922,19 @@ pct_baseline_configure_timekpr_client() {
 
 # Write the aw-server config that binds it to loopback only. The dashboard
 # pulls telemetry over an SSH tunnel; aw-server is never network-exposed
-# (docs/architecture.md).
+# (docs/architecture.md). Written as `$user` when provided (never as root).
 pct_aw_server_config() {
-  local home="$1"
+  local home="$1" user="${2:-}"
   printf '# Managed by pct install-baseline-tools.sh — loopback-only baseline.\n[server]\nhost = "%s"\nport = %s\n' \
     "$AW_HOST" "$AW_PORT" |
-    pct_write_file "${home}/.config/activitywatch/aw-server-rust/config.toml"
+    pct_write_user_file "$user" "${home}/.config/activitywatch/aw-server-rust/config.toml" "$home"
 }
 
-# Write one `systemd --user` unit for a supervised user.
+# Write one `systemd --user` unit for a supervised user (as `$user` when
+# provided, never as root).
 pct_aw_unit() {
-  local home="$1" name="$2" exec_path="$3" desc="$4"
-  pct_write_file "${home}/.config/systemd/user/${name}.service" <<EOF
+  local home="$1" name="$2" exec_path="$3" desc="$4" user="${5:-}"
+  pct_write_user_file "$user" "${home}/.config/systemd/user/${name}.service" "$home" <<EOF
 # Managed by pct install-baseline-tools.sh — ActivityWatch ${AW_VERSION} baseline.
 # Phase 6 Ansible (#91) owns upgrades and any changes beyond this baseline.
 [Unit]
@@ -491,6 +948,86 @@ Restart=on-failure
 [Install]
 WantedBy=default.target
 EOF
+}
+
+# Best-effort `try-restart` of a supervised user's active ActivityWatch
+# `systemd --user` units on upgrade (#347). Skips when no `--user` bus socket
+# exists (new binaries take effect on next login); unit errors warn only.
+pct_aw_restart_user_units() {
+  local user="$1" uid="$2"
+  if pct_is_dry_run; then
+    printf '%s ActivityWatch upgraded: try-restart the aw-server/aw-watcher-* --user units for %s (only if their session is reachable)\n' \
+      "$PCT_DRYRUN_PREFIX" "$user" >&2
+    return 0
+  fi
+  local runtime="${PCT_RUN_USER_DIR}/${uid}"
+  local bus_path="${runtime}/bus"
+  if [ -z "$uid" ] || [ ! -S "$bus_path" ]; then
+    pct_log "user ${user}'s systemd --user bus is absent; upgraded ActivityWatch takes effect on next login"
+    return 0
+  fi
+  pct_log "ActivityWatch upgraded; restarting ${user}'s active --user units to apply"
+  local svc
+  for svc in aw-server aw-watcher-afk aw-watcher-window; do
+    # Warn-and-continue: a single unit failing to bounce must not abort the
+    # reconcile under `set -e` — the upgrade is picked up on next login.
+    "$PCT_SUDO" -u "$user" env \
+      "XDG_RUNTIME_DIR=${runtime}" \
+      "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}" \
+      "$PCT_SYSTEMCTL" --user try-restart "${svc}.service" ||
+      pct_warn "could not restart ${user}'s ${svc}.service; it will pick up the ActivityWatch upgrade on next login"
+  done
+}
+
+# Enable lingering and ActivityWatch `systemd --user` units for one user.
+# Waits briefly for `/run/user/<uid>/bus` after `enable-linger`, starts the
+# display-independent `aw-server` (`enable --now`) and enables the desktop
+# watchers when the bus answers, or falls back non-fatally to enable symlinks.
+pct_aw_enable_user_units() {
+  local user="$1" home="$2" uid="$3"
+  local eff_uid="$uid"
+  pct_is_dry_run && eff_uid="${uid:-<uid>}"
+  local runtime_dir="${PCT_RUN_USER_DIR}/${eff_uid}"
+  local bus_path="${runtime_dir}/bus"
+  local uctl=("$PCT_SUDO" -u "$user" env
+    "XDG_RUNTIME_DIR=${runtime_dir}"
+    "DBUS_SESSION_BUS_ADDRESS=unix:path=${bus_path}"
+    "$PCT_SYSTEMCTL" --user)
+  local svc
+
+  pct_run "$PCT_LOGINCTL" enable-linger "$user"
+
+  if pct_is_dry_run; then
+    pct_run "${uctl[@]}" daemon-reload
+    pct_run "${uctl[@]}" enable --now aw-server.service
+    for svc in aw-watcher-afk aw-watcher-window; do
+      pct_run "${uctl[@]}" enable "${svc}.service"
+    done
+    return 0
+  fi
+
+  if [ -n "$uid" ] && pct_wait_for_user_bus "$bus_path"; then
+    if "${uctl[@]}" daemon-reload; then
+      if ! "${uctl[@]}" enable --now aw-server.service; then
+        pct_warn "could not start aw-server.service for '${user}' via user bus; falling back to enable symlink"
+        pct_aw_enable_unit_symlink "$user" "$home" "aw-server"
+      fi
+      for svc in aw-watcher-afk aw-watcher-window; do
+        if ! "${uctl[@]}" enable "${svc}.service"; then
+          pct_warn "could not enable ${svc}.service for '${user}' via user bus; falling back to enable symlink"
+          pct_aw_enable_unit_symlink "$user" "$home" "$svc"
+        fi
+      done
+      return 0
+    fi
+    pct_warn "user systemd bus for '${user}' did not answer; enabling ActivityWatch units via symlinks (aw-server will start on ${user}'s next login or reboot)"
+  else
+    pct_warn "no active systemd --user bus at ${bus_path} for '${user}' (user has not logged in yet); enabling ActivityWatch units via symlinks — aw-server will start on ${user}'s next login or reboot"
+  fi
+
+  for svc in aw-server aw-watcher-afk aw-watcher-window; do
+    pct_aw_enable_unit_symlink "$user" "$home" "$svc"
+  done
 }
 
 pct_baseline_configure_activitywatch() {
@@ -507,21 +1044,23 @@ pct_baseline_configure_activitywatch() {
     local uid
     uid="$(id -u "$user" 2>/dev/null || true)"
 
+    # All writes inside `$home` drop privileges to `$user` and refuse symlinks
+    # (no root writes into child-owned dirs and no root `chown -R`).
     # aw-server bound to loopback only.
-    pct_aw_server_config "$home"
+    pct_aw_server_config "$home" "$user"
 
     pct_aw_unit "$home" "aw-server" \
       "${AW_PREFIX}/activitywatch/aw-server-rust/aw-server-rust --host ${AW_HOST} --port ${AW_PORT}" \
-      "ActivityWatch server (loopback only)"
+      "ActivityWatch server (loopback only)" "$user"
     pct_aw_unit "$home" "aw-watcher-afk" \
       "${AW_PREFIX}/activitywatch/aw-watcher-afk/aw-watcher-afk" \
-      "ActivityWatch AFK watcher"
+      "ActivityWatch AFK watcher" "$user"
     pct_aw_unit "$home" "aw-watcher-window" \
       "${AW_PREFIX}/activitywatch/aw-watcher-window/aw-watcher-window" \
-      "ActivityWatch window watcher"
+      "ActivityWatch window watcher" "$user"
 
     # The browser extension can't be installed unattended; leave a note.
-    pct_write_file "${home}/Desktop/install-aw-browser-extension.md" <<'EOF'
+    pct_write_user_file "$user" "${home}/Desktop/install-aw-browser-extension.md" "$home" <<'EOF'
 # Install the ActivityWatch browser extension
 
 ActivityWatch tracks application/window time automatically, but accurate
@@ -534,21 +1073,16 @@ It talks only to your local ActivityWatch server (127.0.0.1:5600) — nothing
 leaves this machine until the dashboard pulls it over a secure tunnel.
 EOF
 
-    # We wrote those files as root; hand them back to the user so aw-server
-    # (and `systemctl --user`) can read/write its own config + DB.
-    pct_chown_user "$user" "${home}/.config"
-    pct_chown_user "$user" "${home}/Desktop/install-aw-browser-extension.md"
+    # Enable lingering + per-user units (starting aw-server immediately when the
+    # user's systemd bus is available, or falling back to enable symlinks when
+    # the user has never logged in yet).
+    pct_aw_enable_user_units "$user" "$home" "$uid"
 
-    # Linger so the user manager runs without an active login; then enable the
-    # units. They start on the user's next graphical login (aw-watcher-window /
-    # -afk need a desktop session anyway), or immediately once that session is
-    # up — `enable` here just makes them persistent.
-    pct_run loginctl enable-linger "$user"
-    local svc
-    for svc in aw-server aw-watcher-afk aw-watcher-window; do
-      pct_run sudo -u "$user" XDG_RUNTIME_DIR="/run/user/${uid}" \
-        systemctl --user enable "${svc}.service"
-    done
+    # On an upgrade re-run the units above are already enabled and running the
+    # OLD binary; restart them so the just-installed version takes effect (#347).
+    if [ "${PCT_AW_VERSION_CHANGED:-0}" = "1" ]; then
+      pct_aw_restart_user_units "$user" "$uid"
+    fi
   done
 }
 
@@ -649,12 +1183,16 @@ Installs and baseline-configures Timekpr-nExT, ActivityWatch, and e2guardian
 on a Debian/Ubuntu/Mint client. Run as root (or via sudo) for a real install.
 
 Options:
-  --supervised-user USER   A Linux account to supervise (repeatable). May also
-                           be supplied via PCT_SUPERVISED_USERS (space list).
-  -h, --help               Show this help.
+  --supervised-user USER     A Linux account to supervise (repeatable). May also
+                             be supplied via PCT_SUPERVISED_USERS (space list).
+  --timekpr-mirror-url URL   Server-hosted timekpr-next mirror base URL (e.g.
+                             https://dashboard.lan/apt/timekpr), or 'none' to
+                             disable. Overrides PCT_TIMEKPR_MIRROR_URL.
+  -h, --help                 Show this help.
 
 Environment:
-  PCT_DRY_RUN=1            Print the plan without changing anything.
+  PCT_DRY_RUN=1              Print the plan without changing anything.
+  PCT_TIMEKPR_MIRROR_URL     Optional timekpr-next mirror base URL.
 EOF
 }
 
@@ -677,6 +1215,18 @@ pct_baseline_main() {
       ;;
     --supervised-user=*)
       users+=("${1#*=}")
+      shift
+      ;;
+    --timekpr-mirror-url)
+      [ "$#" -ge 2 ] || {
+        pct_err "--timekpr-mirror-url needs a value"
+        return 2
+      }
+      PCT_TIMEKPR_MIRROR_URL="$2"
+      shift 2
+      ;;
+    --timekpr-mirror-url=*)
+      PCT_TIMEKPR_MIRROR_URL="${1#*=}"
       shift
       ;;
     -h | --help)
