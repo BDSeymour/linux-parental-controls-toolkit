@@ -102,6 +102,31 @@ describe("withinEffectiveDateRange — the date gate alone", () => {
     });
     expect(withinEffectiveDateRange(rule, at)).toBe(true);
   });
+
+  it("evaluates bounded [from, to) ranges and rejects empty or inverted bounds", () => {
+    const start = new Date("2024-06-01T00:00:00Z");
+    const end = new Date("2024-06-10T00:00:00Z");
+    const bounded = mkRule({ effectiveFrom: start, effectiveTo: end });
+    expect(withinEffectiveDateRange(bounded, new Date(start.getTime() - 1))).toBe(false);
+    expect(withinEffectiveDateRange(bounded, start)).toBe(true);
+    expect(withinEffectiveDateRange(bounded, new Date(end.getTime() - 1))).toBe(true);
+    expect(withinEffectiveDateRange(bounded, end)).toBe(false);
+
+    // Empty (from === to) and inverted (from > to) ranges never match.
+    expect(withinEffectiveDateRange(mkRule({ effectiveFrom: at, effectiveTo: at }), at)).toBe(
+      false,
+    );
+    expect(withinEffectiveDateRange(mkRule({ effectiveFrom: end, effectiveTo: start }), at)).toBe(
+      false,
+    );
+  });
+
+  it("fails closed when `at` or either bound is an invalid Date", () => {
+    const invalid = new Date(Number.NaN);
+    expect(withinEffectiveDateRange(mkRule(), invalid)).toBe(false);
+    expect(withinEffectiveDateRange(mkRule({ effectiveFrom: invalid }), at)).toBe(false);
+    expect(withinEffectiveDateRange(mkRule({ effectiveTo: invalid }), at)).toBe(false);
+  });
 });
 
 describe("isRuleActiveAt — date gate", () => {

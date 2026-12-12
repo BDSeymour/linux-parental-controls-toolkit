@@ -26,7 +26,7 @@ import { z } from "zod";
 
 import { listClientLinks } from "../../policy/repository.js";
 import type { PolicyDb } from "../../policy/db.js";
-import { domainsForDenyRule, isAlwaysOnRule } from "../../policy/domain-denies.js";
+import { domainsForDenyRule } from "../../policy/domain-denies.js";
 import { gatherUserScheduleRules } from "../../policy/group-resolution.js";
 import { MINUTES_PER_DAY } from "../../policy/recurrence.js";
 import { withinEffectiveDateRange } from "../../policy/resolve.js";
@@ -90,19 +90,9 @@ export const e2guardianUserFilterSchema = z.object({
   filterGroup: z.number().int().min(FIRST_MANAGED_FILTER_GROUP),
   /** TCP port this user's filter group listens on; the iptables redirect target. */
   listenPort: z.number().int().min(1).max(65535),
-  /**
-   * Domains statically denied for this user, deduplicated and sorted: always-on
-   * denies plus any date-scoped, non-recurring deny whose calendar range is
-   * active at build time (#385).
-   */
+  /** Statically denied domains (deduplicated, sorted): always-on plus active non-recurring date-scoped denies. */
   bannedSites: z.array(z.string().min(1)),
-  /**
-   * Time-window denies, each grouped by its `#time:` tag so one window list
-   * serves all its domains: recurring windows (#216) plus any date-scoped
-   * recurring window active at build time (#385). Empty ⇒ the user has only
-   * static denies (or, combined with an empty `bannedSites`, would not be in
-   * the plan).
-   */
+  /** `#time:`-tagged window denies (recurring plus active date-scoped recurring), grouped by tag. */
   windows: z.array(e2guardianWindowSchema),
 });
 export type E2guardianUserFilter = z.infer<typeof e2guardianUserFilterSchema>;
@@ -128,13 +118,7 @@ export interface BuildE2guardianPlanOptions {
   proxyPort?: number;
   /** Override the redirected destination ports (default `[80, 443]`). */
   redirectPorts?: readonly number[];
-  /**
-   * The instant to resolve date-scoped denies against (#385) — a date-scoped
-   * `deny` is rendered only while its `effective_from`/`effective_to` range
-   * covers this instant. Defaults to now. Always-on and pure recurring denies
-   * ignore it. Injected so the resolution is deterministic in tests and so the
-   * eventual re-push loop can re-evaluate the active set at the date boundary.
-   */
+  /** Instant to evaluate date-scoped denies against (default now). Must be a valid `Date`. */
   at?: Date;
 }
 
@@ -145,27 +129,6 @@ function hasRecurrence(rule: ScheduleRule): boolean {
     rule.recurrenceStartMinute !== null ||
     rule.recurrenceEndMinute !== null
   );
-}
-
-/** Is the rule date-scoped — does it carry an `effective_from`/`effective_to` bound? */
-function isDateScoped(rule: ScheduleRule): boolean {
-  return rule.effectiveFrom !== null || rule.effectiveTo !== null;
-}
-
-/**
- * A schedule is a *recurring window* (#216) when it carries at least one
- * recurrence field (weekday mask and/or intra-day window) **and** is not
- * date-scoped (`effective_from`/`effective_to` both null). Such a window is
- * emitted unconditionally — e2guardian evaluates the weekday/time-of-day
- * constraint itself via a `#time:` tag.
- *
- * A rule that is *both* recurring **and** date-scoped is handled separately
- * (#385): its `#time:` window is emitted only while the calendar range is
- * active (see {@link resolveWindowedDenies}), because e2guardian's `#time:`
- * grammar expresses weekday + time-of-day but not a calendar date range.
- */
-function isRecurringWindow(rule: ScheduleRule): boolean {
-  return !isDateScoped(rule) && hasRecurrence(rule);
 }
 
 /**
@@ -197,9 +160,8 @@ function minuteToHourMinute(minute: number): string {
  *
  * A `null` minute pair means the deny applies all day (`0 0 24 0`); a `null`
  * weekday mask means every day (`0123456`). The end-of-day sentinel `1440`
- * (ADR 0005) formats to the idiomatic e2guardian `24 0`. At least one field is
- * non-null for any rule that reaches here — an always-on rule is filtered out by
- * {@link isRecurringWindow} first.
+ * (ADR 0005) formats to the idiomatic e2guardian `24 0`. Callers gate with
+ * {@link hasRecurrence} so at least one field is non-null.
  */
 export function e2guardianTimeTag(
   recurrenceDays: number | null,
@@ -212,83 +174,45 @@ export function e2guardianTimeTag(
 }
 
 /**
- * Should this deny contribute to the *static* banned-site list at instant `at`?
- * Two shapes belong in the always-blocking list:
- *
- * - an **always-on** deny (no recurrence, no date scope), and
- * - a **date-scoped, non-recurring** deny (a plain calendar range) whose range
- *   covers `at` (#385) — active continuously while in range, so it blocks like
- *   an always-on deny until the range closes and the next re-push drops it.
- *
- * A date-scoped deny that *also* carries a recurrence window is a windowed
- * deny, not a static one — see {@link resolveWindowedDenies}.
+ * Resolve a single user's active domain denies at instant `at` into static
+ * `bannedSites` (non-recurring) and `#time:`-grouped `windows` (recurring).
+ * `withinEffectiveDateRange` returns `true` for unscoped rules, so one pass
+ * covers always-on, pure recurring, and date-scoped denies (including inherited
+ * group rules via {@link gatherUserScheduleRules}).
  */
-function isActiveStaticDeny(rule: ScheduleRule, at: Date): boolean {
-  if (isAlwaysOnRule(rule)) return true;
-  return isDateScoped(rule) && !hasRecurrence(rule) && withinEffectiveDateRange(rule, at);
-}
-
-/**
- * Collect the domains a single user statically denies at instant `at`,
- * deduplicated and sorted — always-on denies plus any date-scoped,
- * non-recurring deny whose calendar range is active (#385). Reads the user's
- * effective schedules — own rules plus inherited group denies (#362) — via
- * {@link gatherUserScheduleRules}.
- */
-function resolveBannedSites(db: PolicyDb, userId: number, at: Date): string[] {
-  const sites = new Set<string>();
-  for (const rule of gatherUserScheduleRules(db, userId)) {
-    if (rule.action !== "deny" || !isActiveStaticDeny(rule, at)) continue;
-    for (const domain of domainsForDenyRule(db, rule)) sites.add(domain);
-  }
-  return [...sites].sort();
-}
-
-/**
- * Should this deny contribute a `#time:` window at instant `at`? Two shapes:
- *
- * - a **recurring, non-date-scoped** window (#216) — emitted unconditionally;
- *   e2guardian evaluates the weekday/time-of-day constraint itself, and
- * - a **date-scoped recurring** window (#385) — emitted only while the calendar
- *   range covers `at`, since e2guardian's `#time:` grammar cannot express the
- *   date range; the dashboard's re-push gates it and the daemon evaluates the
- *   intra-day/weekday part.
- */
-function isActiveWindowedDeny(rule: ScheduleRule, at: Date): boolean {
-  if (isRecurringWindow(rule)) return true;
-  return isDateScoped(rule) && hasRecurrence(rule) && withinEffectiveDateRange(rule, at);
-}
-
-/**
- * Collect a single user's time-window domain denies at instant `at`, grouped by
- * their e2guardian `#time:` tag so denies sharing an identical window collapse to
- * one list. Includes recurring windows (#216) and any date-scoped recurring
- * window whose calendar range is active (#385) — a date-scoped-recurring deny
- * whose window matches an existing tag simply joins that list. Sites within a
- * window are deduplicated and sorted; windows are sorted by tag — so re-running
- * against unchanged policy at the same instant yields an identical plan and the
- * playbook stays idempotent. Reads effective schedules via
- * {@link gatherUserScheduleRules}, so inherited group recurring denies are
- * honoured too (the recurring half of #362's group-deny deferral).
- */
-function resolveWindowedDenies(db: PolicyDb, userId: number, at: Date): E2guardianWindow[] {
+function resolveUserDenies(
+  db: PolicyDb,
+  userId: number,
+  at: Date,
+): { bannedSites: string[]; windows: E2guardianWindow[] } {
+  const staticSites = new Set<string>();
   const sitesByTag = new Map<string, Set<string>>();
+
   for (const rule of gatherUserScheduleRules(db, userId)) {
-    if (rule.action !== "deny" || !isActiveWindowedDeny(rule, at)) continue;
+    if (rule.action !== "deny" || !withinEffectiveDateRange(rule, at)) continue;
     const domains = domainsForDenyRule(db, rule);
     if (domains.length === 0) continue;
-    const tag = e2guardianTimeTag(
-      rule.recurrenceDays,
-      rule.recurrenceStartMinute,
-      rule.recurrenceEndMinute,
-    );
-    const sites = sitesByTag.get(tag) ?? new Set<string>();
-    for (const domain of domains) sites.add(domain);
-    sitesByTag.set(tag, sites);
+
+    if (!hasRecurrence(rule)) {
+      for (const domain of domains) staticSites.add(domain);
+    } else {
+      const tag = e2guardianTimeTag(
+        rule.recurrenceDays,
+        rule.recurrenceStartMinute,
+        rule.recurrenceEndMinute,
+      );
+      const sites = sitesByTag.get(tag) ?? new Set<string>();
+      for (const domain of domains) sites.add(domain);
+      sitesByTag.set(tag, sites);
+    }
   }
-  return [...sitesByTag.entries()]
-    .map(([timeTag, sites]) => ({ timeTag, sites: [...sites].sort() }))
-    .sort((a, b) => (a.timeTag < b.timeTag ? -1 : a.timeTag > b.timeTag ? 1 : 0));
+
+  return {
+    bannedSites: [...staticSites].sort(),
+    windows: [...sitesByTag.entries()]
+      .map(([timeTag, sites]) => ({ timeTag, sites: [...sites].sort() }))
+      .sort((a, b) => (a.timeTag < b.timeTag ? -1 : a.timeTag > b.timeTag ? 1 : 0)),
+  };
 }
 
 /**
@@ -323,11 +247,13 @@ export function buildE2guardianPlan(
   const proxyPort = options.proxyPort ?? DEFAULT_PROXY_PORT;
   const redirectPorts = [...(options.redirectPorts ?? DEFAULT_REDIRECT_PORTS)];
   const at = options.at ?? new Date();
+  if (Number.isNaN(at.getTime())) {
+    throw new RangeError("options.at must be a valid Date");
+  }
 
   const users: E2guardianUserFilter[] = [];
   for (const link of listClientLinks(db, clientId)) {
-    const bannedSites = resolveBannedSites(db, link.userId, at);
-    const windows = resolveWindowedDenies(db, link.userId, at);
+    const { bannedSites, windows } = resolveUserDenies(db, link.userId, at);
     if (bannedSites.length === 0 && windows.length === 0) continue;
     const index = users.length;
     users.push({

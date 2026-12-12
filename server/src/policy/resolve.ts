@@ -205,21 +205,22 @@ function isAlwaysOn(rule: ScheduleRule): boolean {
 }
 
 /**
- * The **date gate** alone (ADR 0005): does instant `at` fall inside the rule's
- * `[effective_from, effective_to)` calendar range, with either bound open?
- *
- * The bounds are stored as instants fixed at local-day boundaries (ADR 0005),
- * so this is a pure instant comparison — timezone-independent. Split out from
- * {@link isRuleActiveAt} so a caller that must apply *only* the date gate — and
- * evaluate the recurrence part elsewhere — shares the exact same semantics.
- * e2guardian date-scoped denies (#385) are the motivating case: the daemon
- * evaluates the recurrence window itself via its native `#time:` tag, so the
- * renderer needs the calendar-range gate without the recurrence gate.
+ * ADR 0005 date gate: `effective_from <= at < effective_to` (either bound
+ * open, UTC instant comparison — timezone-independent). Returns `false` if
+ * `at` or either bound is an invalid `Date` (`NaN`). Shared by
+ * {@link isRuleActiveAt} and callers that apply only the calendar-range gate.
  */
 export function withinEffectiveDateRange(rule: ScheduleRule, at: Date): boolean {
   const t = at.getTime();
-  if (rule.effectiveFrom !== null && t < rule.effectiveFrom.getTime()) return false;
-  if (rule.effectiveTo !== null && t >= rule.effectiveTo.getTime()) return false;
+  if (Number.isNaN(t)) return false;
+  if (rule.effectiveFrom !== null) {
+    const from = rule.effectiveFrom.getTime();
+    if (Number.isNaN(from) || t < from) return false;
+  }
+  if (rule.effectiveTo !== null) {
+    const to = rule.effectiveTo.getTime();
+    if (Number.isNaN(to) || t >= to) return false;
+  }
   return true;
 }
 

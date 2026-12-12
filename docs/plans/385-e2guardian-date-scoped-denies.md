@@ -62,13 +62,14 @@ tests unchanged.
 
 ### 2. `server/src/transport/ansible/e2guardian.ts`
 
-- Add `at?: Date` to `BuildE2guardianPlanOptions` (default `new Date()`); thread
-  it through `buildE2guardianPlan` → `resolveBannedSites` / `resolveWindowedDenies`.
-- Add small local predicates `isDateScoped(rule)` and `hasRecurrence(rule)`.
-- `resolveBannedSites`: include a deny when `isAlwaysOn(rule)` **or**
-  (`isDateScoped(rule) && !hasRecurrence(rule) && withinEffectiveDateRange(rule, at)`).
-- `resolveWindowedDenies`: include a deny when `isRecurringWindow(rule)` **or**
-  (`isDateScoped(rule) && hasRecurrence(rule) && withinEffectiveDateRange(rule, at)`).
+- Add `at?: Date` to `BuildE2guardianPlanOptions` (default `new Date()`,
+  validated against `NaN`); thread it through `buildE2guardianPlan` →
+  `resolveUserDenies`.
+- Add a small local `hasRecurrence(rule)` predicate and filter each user's
+  schedules once with `withinEffectiveDateRange(rule, at)` (which returns
+  `true` for unscoped rules) — routing non-recurring denies to `bannedSites`
+  and recurring denies to `#time:` `windows`, reusing `domainsForDenyRule` from
+  `server/src/policy/domain-denies.ts`.
 - Update the module/helper doc comments (they currently say date-scoped denies
   are deferred to #142).
 
@@ -102,7 +103,7 @@ config files and signalling a reload, driven by `ansible-playbook` as a
 subprocess — no linkage, import, or vendoring (`CLAUDE.md` → "License
 boundaries" 3 & 6).
 
-## Deferred (tracked → follow-up issue)
+## Deferred (tracked → #433)
 
 The **date-boundary re-push cadence** — a periodic rebuild+push of the
 e2guardian plan so a date-scoped deny switches on/off as its range opens/closes
@@ -110,4 +111,4 @@ e2guardian plan so a date-scoped deny switches on/off as its range opens/closes
 already deferred (`pushE2guardianFiltering` has no production caller yet; the
 `transport/reapply` scheduler re-runs playbooks but does not rebuild plans from
 policy). This PR makes the pure `buildE2guardianPlan` seam correct for any
-injected instant; a follow-up issue tracks wiring the periodic re-push.
+injected instant; #433 tracks wiring the periodic re-push.

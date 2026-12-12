@@ -56,6 +56,18 @@ function addLinkedUser(
   return userId;
 }
 
+/** Run a test body against a fresh DB with one client and Alice (uid 1001), always closing the DB. */
+function withSingleUser(fn: (ctx: { db: TestDb; clientId: number; alice: number }) => void): void {
+  const db = testDb();
+  try {
+    const clientId = createClient(db, { hostname: "mint-01", sshUser: "pct-agent" }).id;
+    const alice = addLinkedUser(db, clientId, "Alice", "alice", 1001);
+    fn({ db, clientId, alice });
+  } finally {
+    db.$client.close();
+  }
+}
+
 describe("buildE2guardianPlan", () => {
   it("collects a user's always-on domain denies into a deterministic filter group", () => {
     const db = testDb();
@@ -111,95 +123,150 @@ describe("buildE2guardianPlan", () => {
     db.$client.close();
   });
 
-  it("ignores allow/extend rules and out-of-range date-scoped denies (no static or windowed filter)", () => {
-    const db = testDb();
-    const clientId = createClient(db, { hostname: "mint-01", sshUser: "pct-agent" }).id;
-    const alice = addLinkedUser(db, clientId, "Alice", "alice", 1001);
-    const tiktok = createActivity(db, { kind: "domain", matcher: "tiktok.com" });
-    const news = createActivity(db, { kind: "domain", matcher: "news.example" });
+  it("ignores allow/extend rules (including active date-scoped ones) and out-of-range denies", () => {
+    withSingleUser(({ db, clientId, alice }) => {
+      const tiktok = createActivity(db, { kind: "domain", matcher: "tiktok.com" });
+      const news = createActivity(db, { kind: "domain", matcher: "news.example" });
+      const games = createActivity(db, { kind: "domain", matcher: "games.example" });
+      const range = {
+        effectiveFrom: new Date("2026-01-01T00:00:00Z"),
+        effectiveTo: new Date("2026-12-31T00:00:00Z"),
+      };
 
-    // allow → not a filter
-    createSchedule(db, {
-      userId: alice,
-      targetKind: "activity",
-      targetId: tiktok.id,
-      action: "allow",
-    });
-    // A date-scoped deny whose calendar range has not opened yet: resolved
-    // against an instant before `effective_from`, so it is inactive and renders
-    // no filter (#385). The active case is covered below.
-    createSchedule(db, {
-      userId: alice,
-      targetKind: "activity",
-      targetId: news.id,
-      action: "deny",
-      effectiveFrom: new Date("2026-01-01T00:00:00Z"),
-    });
+      // Always-on allow, active date-scoped allow, and active date-scoped recurring extend.
+      createSchedule(db, {
+        userId: alice,
+        targetKind: "activity",
+        targetId: tiktok.id,
+        action: "allow",
+      });
+      createSchedule(db, {
+        userId: alice,
+        targetKind: "activity",
+        targetId: games.id,
+        action: "allow",
+        ...range,
+      });
+      createSchedule(db, {
+        userId: alice,
+        targetKind: "activity",
+        targetId: games.id,
+        action: "extend",
+        recurrenceDays: 0b0011111,
+        recurrenceStartMinute: 16 * 60,
+        recurrenceEndMinute: 18 * 60,
+        ...range,
+      });
+      // Out-of-range date-scoped deny (starts after `at`).
+      createSchedule(db, {
+        userId: alice,
+        targetKind: "activity",
+        targetId: news.id,
+        action: "deny",
+        effectiveFrom: new Date("2026-09-01T00:00:00Z"),
+      });
 
-    const plan = buildE2guardianPlan(db, clientId, { at: new Date("2025-12-01T00:00:00Z") });
-    expect(plan.users).toEqual([]);
-    db.$client.close();
+      expect(
+        buildE2guardianPlan(db, clientId, { at: new Date("2026-06-15T12:00:00Z") }).users,
+      ).toEqual([]);
+    });
   });
 
-  it("renders a date-scoped non-recurring deny as a static banned site while active (#385)", () => {
-    const db = testDb();
-    const clientId = createClient(db, { hostname: "mint-01", sshUser: "pct-agent" }).id;
-    const alice = addLinkedUser(db, clientId, "Alice", "alice", 1001);
-    const social = createActivity(db, { kind: "domain", matcher: "social.example" });
-    // "No social media until 2026-09-01" — a plain calendar range, no recurrence.
-    createSchedule(db, {
-      userId: alice,
-      targetKind: "activity",
-      targetId: social.id,
-      action: "deny",
-      effectiveTo: new Date("2026-09-01T00:00:00Z"),
-    });
+  it("gates date-scoped non-recurring denies on [effective_from, effective_to) including open bounds (#385)", () => {
+    withSingleUser(({ db, clientId, alice }) => {
+      const social = createActivity(db, { kind: "domain", matcher: "social.example" });
+      const news = createActivity(db, { kind: "domain", matcher: "news.example" });
+      const start = new Date("2026-06-01T00:00:00Z");
+      const end = new Date("2026-09-01T00:00:00Z");
 
-    const plan = buildE2guardianPlan(db, clientId, { at: new Date("2026-06-15T12:00:00Z") });
-    expect(plan.users[0]?.bannedSites).toEqual(["social.example"]);
-    expect(plan.users[0]?.windows).toEqual([]);
-    db.$client.close();
+      // Open-ended upper bound (effectiveFrom only).
+      createSchedule(db, {
+        userId: alice,
+        targetKind: "activity",
+        targetId: news.id,
+        action: "deny",
+        effectiveFrom: start,
+      });
+      // Open-ended lower bound (effectiveTo only).
+      createSchedule(db, {
+        userId: alice,
+        targetKind: "activity",
+        targetId: social.id,
+        action: "deny",
+        effectiveTo: end,
+      });
+
+      // Before `start`: only `social.example` is active.
+      const beforeStart = buildE2guardianPlan(db, clientId, { at: new Date(start.getTime() - 1) });
+      expect(beforeStart.users[0]?.bannedSites).toEqual(["social.example"]);
+      expect(beforeStart.users[0]?.windows).toEqual([]);
+
+      // At `start` (inclusive) and 1ms before `end`: both active.
+      expect(buildE2guardianPlan(db, clientId, { at: start }).users[0]?.bannedSites).toEqual([
+        "news.example",
+        "social.example",
+      ]);
+      expect(
+        buildE2guardianPlan(db, clientId, { at: new Date(end.getTime() - 1) }).users[0]
+          ?.bannedSites,
+      ).toEqual(["news.example", "social.example"]);
+
+      // At `end` (exclusive): `social.example` drops out; `news.example` stays active.
+      expect(buildE2guardianPlan(db, clientId, { at: end }).users[0]?.bannedSites).toEqual([
+        "news.example",
+      ]);
+    });
   });
 
-  it("skips a date-scoped non-recurring deny before its range opens (#385)", () => {
-    const db = testDb();
-    const clientId = createClient(db, { hostname: "mint-01", sshUser: "pct-agent" }).id;
-    const alice = addLinkedUser(db, clientId, "Alice", "alice", 1001);
-    const social = createActivity(db, { kind: "domain", matcher: "social.example" });
-    createSchedule(db, {
-      userId: alice,
-      targetKind: "activity",
-      targetId: social.id,
-      action: "deny",
-      effectiveFrom: new Date("2026-09-01T00:00:00Z"),
-    });
+  it("includes inherited group date-scoped denies and deduplicates with always-on denies (#385)", () => {
+    withSingleUser(({ db, clientId, alice }) => {
+      const kids = createUserGroup(db, { name: "Kids" });
+      addUserToGroup(db, kids.id, alice);
+      const social = createActivity(db, { kind: "domain", matcher: "social.example" });
+      const games = createActivity(db, { kind: "domain", matcher: "games.example" });
+      const range = {
+        effectiveFrom: new Date("2026-06-01T00:00:00Z"),
+        effectiveTo: new Date("2026-09-01T00:00:00Z"),
+      };
 
-    // `at` before effective_from → not yet active.
-    const plan = buildE2guardianPlan(db, clientId, { at: new Date("2026-06-15T12:00:00Z") });
-    expect(plan.users).toEqual([]);
-    db.$client.close();
+      // Always-on own deny + active date-scoped group deny on the same domain + another group deny.
+      createSchedule(db, {
+        userId: alice,
+        targetKind: "activity",
+        targetId: social.id,
+        action: "deny",
+      });
+      createGroupSchedule(db, {
+        userGroupId: kids.id,
+        targetKind: "activity",
+        targetId: social.id,
+        action: "deny",
+        ...range,
+      });
+      createGroupSchedule(db, {
+        userGroupId: kids.id,
+        targetKind: "activity",
+        targetId: games.id,
+        action: "deny",
+        ...range,
+      });
+
+      const inRange = buildE2guardianPlan(db, clientId, { at: new Date("2026-07-01T00:00:00Z") });
+      expect(inRange.users[0]?.bannedSites).toEqual(["games.example", "social.example"]);
+
+      const afterRange = buildE2guardianPlan(db, clientId, {
+        at: new Date("2026-09-01T00:00:00Z"),
+      });
+      expect(afterRange.users[0]?.bannedSites).toEqual(["social.example"]);
+    });
   });
 
-  it("treats effective_to as exclusive — a deny is inactive exactly at its end instant (#385)", () => {
-    const db = testDb();
-    const clientId = createClient(db, { hostname: "mint-01", sshUser: "pct-agent" }).id;
-    const alice = addLinkedUser(db, clientId, "Alice", "alice", 1001);
-    const social = createActivity(db, { kind: "domain", matcher: "social.example" });
-    const end = new Date("2026-09-01T00:00:00Z");
-    createSchedule(db, {
-      userId: alice,
-      targetKind: "activity",
-      targetId: social.id,
-      action: "deny",
-      effectiveTo: end,
+  it("rejects an invalid `options.at` Date", () => {
+    withSingleUser(({ db, clientId }) => {
+      expect(() => buildE2guardianPlan(db, clientId, { at: new Date(Number.NaN) })).toThrow(
+        RangeError,
+      );
     });
-
-    // Gate is [from, to): at === effective_to is already outside the range.
-    expect(buildE2guardianPlan(db, clientId, { at: end }).users).toEqual([]);
-    // One millisecond earlier is still inside.
-    const justBefore = buildE2guardianPlan(db, clientId, { at: new Date(end.getTime() - 1) });
-    expect(justBefore.users[0]?.bannedSites).toEqual(["social.example"]);
-    db.$client.close();
   });
 
   it("ignores an overall (null-target) deny — it is not a per-website filter", () => {
@@ -546,91 +613,71 @@ describe("buildE2guardianPlan — recurring time-window denies (#216)", () => {
     db.$client.close();
   });
 
-  it("renders a date-scoped recurring deny as a #time: window while its range is active (#385)", () => {
-    const db = testDb();
-    const clientId = createClient(db, { hostname: "mint-01", sshUser: "pct-agent" }).id;
-    const alice = addLinkedUser(db, clientId, "Alice", "alice", 1001);
-    const reddit = createActivity(db, { kind: "domain", matcher: "reddit.com" });
-    // Recurrence set AND date-scoped: e2guardian's #time: expresses the weekday/
-    // time-of-day part, and the dashboard gates the calendar range by rendering
-    // the window only while `at` is inside [effective_from, effective_to).
-    createSchedule(db, {
-      userId: alice,
-      targetKind: "activity",
-      targetId: reddit.id,
-      action: "deny",
-      recurrenceDays: 0b0011111,
-      recurrenceStartMinute: 16 * 60,
-      recurrenceEndMinute: 18 * 60,
-      effectiveFrom: new Date("2026-01-01T00:00:00Z"),
-      effectiveTo: new Date("2026-12-31T00:00:00Z"),
+  it("gates a date-scoped recurring deny as a #time: window on [effective_from, effective_to) (#385)", () => {
+    withSingleUser(({ db, clientId, alice }) => {
+      const reddit = createActivity(db, { kind: "domain", matcher: "reddit.com" });
+      const start = new Date("2026-01-01T00:00:00Z");
+      const end = new Date("2026-12-31T00:00:00Z");
+      createSchedule(db, {
+        userId: alice,
+        targetKind: "activity",
+        targetId: reddit.id,
+        action: "deny",
+        recurrenceDays: 0b0011111,
+        recurrenceStartMinute: 16 * 60,
+        recurrenceEndMinute: 18 * 60,
+        effectiveFrom: start,
+        effectiveTo: end,
+      });
+
+      // Before start and at/after end → skipped.
+      expect(
+        buildE2guardianPlan(db, clientId, { at: new Date(start.getTime() - 1) }).users,
+      ).toEqual([]);
+      expect(buildE2guardianPlan(db, clientId, { at: end }).users).toEqual([]);
+
+      // At start (inclusive) and 1ms before end → #time: window only, no static entry.
+      for (const instant of [start, new Date(end.getTime() - 1)]) {
+        const plan = buildE2guardianPlan(db, clientId, { at: instant });
+        expect(plan.users[0]?.windows).toEqual([
+          { timeTag: "16 0 18 0 12345", sites: ["reddit.com"] },
+        ]);
+        expect(plan.users[0]?.bannedSites).toEqual([]);
+      }
     });
-
-    const active = buildE2guardianPlan(db, clientId, { at: new Date("2026-06-15T12:00:00Z") });
-    expect(active.users[0]?.windows).toEqual([
-      { timeTag: "16 0 18 0 12345", sites: ["reddit.com"] },
-    ]);
-    expect(active.users[0]?.bannedSites).toEqual([]);
-    db.$client.close();
-  });
-
-  it("skips a date-scoped recurring deny once its range has closed (#385)", () => {
-    const db = testDb();
-    const clientId = createClient(db, { hostname: "mint-01", sshUser: "pct-agent" }).id;
-    const alice = addLinkedUser(db, clientId, "Alice", "alice", 1001);
-    const reddit = createActivity(db, { kind: "domain", matcher: "reddit.com" });
-    createSchedule(db, {
-      userId: alice,
-      targetKind: "activity",
-      targetId: reddit.id,
-      action: "deny",
-      recurrenceDays: 0b0011111,
-      recurrenceStartMinute: 16 * 60,
-      recurrenceEndMinute: 18 * 60,
-      effectiveFrom: new Date("2026-01-01T00:00:00Z"),
-      effectiveTo: new Date("2026-12-31T00:00:00Z"),
-    });
-
-    // `at` at/after effective_to → the range is closed (gate is [from, to)).
-    const closed = buildE2guardianPlan(db, clientId, { at: new Date("2027-01-01T00:00:00Z") });
-    expect(closed.users).toEqual([]);
-    db.$client.close();
   });
 
   it("collapses a date-scoped recurring deny into an identically-tagged recurring window (#385)", () => {
-    const db = testDb();
-    const clientId = createClient(db, { hostname: "mint-01", sshUser: "pct-agent" }).id;
-    const alice = addLinkedUser(db, clientId, "Alice", "alice", 1001);
-    const reddit = createActivity(db, { kind: "domain", matcher: "reddit.com" });
-    const tumblr = createActivity(db, { kind: "domain", matcher: "tumblr.com" });
-    // A plain recurring deny (always emitted) …
-    createSchedule(db, {
-      userId: alice,
-      targetKind: "activity",
-      targetId: reddit.id,
-      action: "deny",
-      recurrenceDays: 0b0011111,
-      recurrenceStartMinute: 16 * 60,
-      recurrenceEndMinute: 18 * 60,
-    });
-    // … and a date-scoped recurring deny sharing the same #time: tag, active now.
-    createSchedule(db, {
-      userId: alice,
-      targetKind: "activity",
-      targetId: tumblr.id,
-      action: "deny",
-      recurrenceDays: 0b0011111,
-      recurrenceStartMinute: 16 * 60,
-      recurrenceEndMinute: 18 * 60,
-      effectiveFrom: new Date("2026-01-01T00:00:00Z"),
-      effectiveTo: new Date("2026-12-31T00:00:00Z"),
-    });
+    withSingleUser(({ db, clientId, alice }) => {
+      const reddit = createActivity(db, { kind: "domain", matcher: "reddit.com" });
+      const tumblr = createActivity(db, { kind: "domain", matcher: "tumblr.com" });
+      const window = {
+        recurrenceDays: 0b0011111,
+        recurrenceStartMinute: 16 * 60,
+        recurrenceEndMinute: 18 * 60,
+      } as const;
+      createSchedule(db, {
+        userId: alice,
+        targetKind: "activity",
+        targetId: reddit.id,
+        action: "deny",
+        ...window,
+      });
+      createSchedule(db, {
+        userId: alice,
+        targetKind: "activity",
+        targetId: tumblr.id,
+        action: "deny",
+        ...window,
+        effectiveFrom: new Date("2026-01-01T00:00:00Z"),
+        effectiveTo: new Date("2026-12-31T00:00:00Z"),
+      });
 
-    const plan = buildE2guardianPlan(db, clientId, { at: new Date("2026-06-15T12:00:00Z") });
-    expect(plan.users[0]?.windows).toEqual([
-      { timeTag: "16 0 18 0 12345", sites: ["reddit.com", "tumblr.com"] },
-    ]);
-    db.$client.close();
+      const plan = buildE2guardianPlan(db, clientId, { at: new Date("2026-06-15T12:00:00Z") });
+      expect(plan.users[0]?.windows).toEqual([
+        { timeTag: "16 0 18 0 12345", sites: ["reddit.com", "tumblr.com"] },
+      ]);
+    });
   });
 
   it("skips a domain_group windowed deny (named bundles owned by #178/#195)", () => {
