@@ -205,6 +205,26 @@ function isAlwaysOn(rule: ScheduleRule): boolean {
 }
 
 /**
+ * ADR 0005 date gate: `effective_from <= at < effective_to` (either bound
+ * open, UTC instant comparison — timezone-independent). Returns `false` if
+ * `at` or either bound is an invalid `Date` (`NaN`). Shared by
+ * {@link isRuleActiveAt} and callers that apply only the calendar-range gate.
+ */
+export function withinEffectiveDateRange(rule: ScheduleRule, at: Date): boolean {
+  const t = at.getTime();
+  if (Number.isNaN(t)) return false;
+  if (rule.effectiveFrom !== null) {
+    const from = rule.effectiveFrom.getTime();
+    if (Number.isNaN(from) || t < from) return false;
+  }
+  if (rule.effectiveTo !== null) {
+    const to = rule.effectiveTo.getTime();
+    if (Number.isNaN(to) || t >= to) return false;
+  }
+  return true;
+}
+
+/**
  * Is `rule` active at instant `T` in `tz`? Implements the predicate ADR 0005
  * defines (the one {@link import("./schedule-precedence.js")} leaves
  * injectable): the **date gate** (`effective_from ≤ T < effective_to`, either
@@ -217,11 +237,8 @@ function isAlwaysOn(rule: ScheduleRule): boolean {
  * but at day granularity for the recurrence window it projects.
  */
 export function isRuleActiveAt(rule: ScheduleRule, at: Date, tz: string): boolean {
-  const t = at.getTime();
-
   // Date gate: [effective_from, effective_to), either bound open.
-  if (rule.effectiveFrom !== null && t < rule.effectiveFrom.getTime()) return false;
-  if (rule.effectiveTo !== null && t >= rule.effectiveTo.getTime()) return false;
+  if (!withinEffectiveDateRange(rule, at)) return false;
 
   if (isAlwaysOn(rule)) return true;
 

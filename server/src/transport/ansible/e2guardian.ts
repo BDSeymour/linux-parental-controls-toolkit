@@ -6,9 +6,10 @@
  * subprocess dispatch is a thin, injected seam:
  *
  * 1. {@link buildE2guardianPlan} resolves a typed, validated **filter plan**
- *    from the policy store — for each supervised user on a client, the set of
- *    domains that are *always-on denied*, assigned a deterministic e2guardian
- *    filter group + listen port.
+ *    from the policy store — for each supervised user on a client, the domains
+ *    denied in each of the three `deny` shapes (always-on, recurring `#time:`
+ *    windows #216, and date-scoped calendar ranges #385), assigned a
+ *    deterministic e2guardian filter group + listen port.
  * 2. {@link pushE2guardianFiltering} hands that plan to the existing
  *    {@link AnsibleRunner} as `--extra-vars` and records the run in the audit
  *    log. The playbook (`client/ansible/playbooks/e2guardian-filtering.yml`)
@@ -25,9 +26,10 @@ import { z } from "zod";
 
 import { listClientLinks } from "../../policy/repository.js";
 import type { PolicyDb } from "../../policy/db.js";
-import { domainsForDenyRule, resolveAlwaysOnDomainDenies } from "../../policy/domain-denies.js";
+import { domainsForDenyRule } from "../../policy/domain-denies.js";
 import { gatherUserScheduleRules } from "../../policy/group-resolution.js";
 import { MINUTES_PER_DAY } from "../../policy/recurrence.js";
+import { withinEffectiveDateRange } from "../../policy/resolve.js";
 import type { ScheduleRule } from "../../policy/schedule-precedence.js";
 import { redactArgv, type AuditEntry, type AuditSink } from "../audit/index.js";
 
@@ -88,13 +90,9 @@ export const e2guardianUserFilterSchema = z.object({
   filterGroup: z.number().int().min(FIRST_MANAGED_FILTER_GROUP),
   /** TCP port this user's filter group listens on; the iptables redirect target. */
   listenPort: z.number().int().min(1).max(65535),
-  /** Domains denied for this user, deduplicated and sorted (always-on denies only). */
+  /** Statically denied domains (deduplicated, sorted): always-on plus active non-recurring date-scoped denies. */
   bannedSites: z.array(z.string().min(1)),
-  /**
-   * Recurring time-window denies (#216), each grouped by its `#time:` tag so one
-   * window list serves all its domains. Empty ⇒ the user has only always-on
-   * denies (or, combined with an empty `bannedSites`, would not be in the plan).
-   */
+  /** `#time:`-tagged window denies (recurring plus active date-scoped recurring), grouped by tag. */
   windows: z.array(e2guardianWindowSchema),
 });
 export type E2guardianUserFilter = z.infer<typeof e2guardianUserFilterSchema>;
@@ -120,18 +118,12 @@ export interface BuildE2guardianPlanOptions {
   proxyPort?: number;
   /** Override the redirected destination ports (default `[80, 443]`). */
   redirectPorts?: readonly number[];
+  /** Instant to evaluate date-scoped denies against (default now). Must be a valid `Date`. */
+  at?: Date;
 }
 
-/**
- * A schedule is a *recurring window* (#216) when it carries at least one
- * recurrence field (weekday mask and/or intra-day window) **and** is not
- * date-scoped (`effective_from`/`effective_to` both null). e2guardian's `#time:`
- * grammar expresses weekday + time-of-day but not calendar date ranges, so
- * date-scoped denies are deliberately excluded and ride with the date-scoped
- * resolver work (#142).
- */
-function isRecurringWindow(rule: ScheduleRule): boolean {
-  if (rule.effectiveFrom !== null || rule.effectiveTo !== null) return false;
+/** Does the rule carry any recurrence field (weekday mask and/or intra-day window)? */
+function hasRecurrence(rule: ScheduleRule): boolean {
   return (
     rule.recurrenceDays !== null ||
     rule.recurrenceStartMinute !== null ||
@@ -168,9 +160,8 @@ function minuteToHourMinute(minute: number): string {
  *
  * A `null` minute pair means the deny applies all day (`0 0 24 0`); a `null`
  * weekday mask means every day (`0123456`). The end-of-day sentinel `1440`
- * (ADR 0005) formats to the idiomatic e2guardian `24 0`. At least one field is
- * non-null for any rule that reaches here — an always-on rule is filtered out by
- * {@link isRecurringWindow} first.
+ * (ADR 0005) formats to the idiomatic e2guardian `24 0`. Callers gate with
+ * {@link hasRecurrence} so at least one field is non-null.
  */
 export function e2guardianTimeTag(
   recurrenceDays: number | null,
@@ -183,44 +174,62 @@ export function e2guardianTimeTag(
 }
 
 /**
- * Collect a single user's recurring time-window domain denies (#216), grouped by
- * their e2guardian `#time:` tag so denies sharing an identical window collapse to
- * one list. Sites within a window are deduplicated and sorted; windows are sorted
- * by tag — so re-running against unchanged policy yields an identical plan and
- * the playbook stays idempotent. Reads effective schedules via
- * {@link gatherUserScheduleRules}, so inherited group recurring denies are
- * honoured too (the recurring half of #362's group-deny deferral).
+ * Resolve a single user's active domain denies at instant `at` into static
+ * `bannedSites` (non-recurring) and `#time:`-grouped `windows` (recurring).
+ * `withinEffectiveDateRange` returns `true` for unscoped rules, so one pass
+ * covers always-on, pure recurring, and date-scoped denies (including inherited
+ * group rules via {@link gatherUserScheduleRules}).
  */
-function resolveWindowedDenies(db: PolicyDb, userId: number): E2guardianWindow[] {
+function resolveUserDenies(
+  db: PolicyDb,
+  userId: number,
+  at: Date,
+): { bannedSites: string[]; windows: E2guardianWindow[] } {
+  const staticSites = new Set<string>();
   const sitesByTag = new Map<string, Set<string>>();
+
   for (const rule of gatherUserScheduleRules(db, userId)) {
-    if (rule.action !== "deny" || !isRecurringWindow(rule)) continue;
+    if (rule.action !== "deny" || !withinEffectiveDateRange(rule, at)) continue;
     const domains = domainsForDenyRule(db, rule);
     if (domains.length === 0) continue;
-    const tag = e2guardianTimeTag(
-      rule.recurrenceDays,
-      rule.recurrenceStartMinute,
-      rule.recurrenceEndMinute,
-    );
-    const sites = sitesByTag.get(tag) ?? new Set<string>();
-    for (const domain of domains) sites.add(domain);
-    sitesByTag.set(tag, sites);
+
+    if (!hasRecurrence(rule)) {
+      for (const domain of domains) staticSites.add(domain);
+    } else {
+      const tag = e2guardianTimeTag(
+        rule.recurrenceDays,
+        rule.recurrenceStartMinute,
+        rule.recurrenceEndMinute,
+      );
+      const sites = sitesByTag.get(tag) ?? new Set<string>();
+      for (const domain of domains) sites.add(domain);
+      sitesByTag.set(tag, sites);
+    }
   }
-  return [...sitesByTag.entries()]
-    .map(([timeTag, sites]) => ({ timeTag, sites: [...sites].sort() }))
-    .sort((a, b) => (a.timeTag < b.timeTag ? -1 : a.timeTag > b.timeTag ? 1 : 0));
+
+  return {
+    bannedSites: [...staticSites].sort(),
+    windows: [...sitesByTag.entries()]
+      .map(([timeTag, sites]) => ({ timeTag, sites: [...sites].sort() }))
+      .sort((a, b) => (a.timeTag < b.timeTag ? -1 : a.timeTag > b.timeTag ? 1 : 0)),
+  };
 }
 
 /**
  * Build the e2guardian filter plan for a client from the policy store.
  *
- * Every supervised user linked to the client that has at least one always-on
- * domain deny **or** a recurring window deny (#216) gets a managed filter group;
- * users with nothing to block are omitted entirely (their traffic stays on the
- * permissive baseline, so we add neither a group nor an iptables redirect for
- * them). A windowed-only user still gets a group + redirect: outside the window
- * their list is inactive, so nothing is blocked — which is the intended
- * behaviour. Group numbers and listen ports are assigned deterministically in
+ * Every supervised user linked to the client with at least one deny active at
+ * `options.at` (default now) — always-on, a recurring window (#216), or a
+ * date-scoped calendar range (#385) — gets a managed filter group; users with
+ * nothing to block *at that instant* are omitted entirely (their traffic stays
+ * on the permissive baseline, so we add neither a group nor an iptables
+ * redirect for them). A windowed-only user still gets a group + redirect:
+ * outside the window their list is inactive, so nothing is blocked — which is
+ * the intended behaviour. Because a date-scoped deny is resolved against `at`,
+ * the plan is a snapshot for that instant; a periodic re-push re-evaluates the
+ * active set as calendar ranges open and close (config-file + reload — the #216
+ * mechanism decision, `docs/architecture.md` → "Enforcement responsibilities").
+ * Group numbers and listen ports are assigned deterministically in
  * `listClientLinks` order (ascending user id), so re-running against unchanged
  * policy produces an identical plan — the playbook is idempotent.
  *
@@ -237,11 +246,14 @@ export function buildE2guardianPlan(
 ): E2guardianPlan {
   const proxyPort = options.proxyPort ?? DEFAULT_PROXY_PORT;
   const redirectPorts = [...(options.redirectPorts ?? DEFAULT_REDIRECT_PORTS)];
+  const at = options.at ?? new Date();
+  if (Number.isNaN(at.getTime())) {
+    throw new RangeError("options.at must be a valid Date");
+  }
 
   const users: E2guardianUserFilter[] = [];
   for (const link of listClientLinks(db, clientId)) {
-    const bannedSites = resolveAlwaysOnDomainDenies(db, link.userId);
-    const windows = resolveWindowedDenies(db, link.userId);
+    const { bannedSites, windows } = resolveUserDenies(db, link.userId, at);
     if (bannedSites.length === 0 && windows.length === 0) continue;
     const index = users.length;
     users.push({

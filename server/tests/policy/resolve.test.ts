@@ -14,6 +14,7 @@ import {
   overallDailySecondsForWeekday,
   ruleActiveAt,
   selectBudgetsForWeekday,
+  withinEffectiveDateRange,
   type BudgetInput,
   type EffectivePolicyInput,
   type ExceptionInput,
@@ -71,6 +72,62 @@ function mkInput(overrides: Partial<EffectivePolicyInput> = {}): EffectivePolicy
     ...overrides,
   };
 }
+
+describe("withinEffectiveDateRange — the date gate alone", () => {
+  const at = new Date("2024-06-03T12:00:00Z");
+
+  it("an unscoped rule (both bounds null) is always in range", () => {
+    expect(withinEffectiveDateRange(mkRule(), at)).toBe(true);
+  });
+
+  it("is false before effective_from and true at/after it (inclusive lower bound)", () => {
+    const rule = mkRule({ effectiveFrom: at });
+    expect(withinEffectiveDateRange(rule, new Date(at.getTime() - 1))).toBe(false);
+    expect(withinEffectiveDateRange(rule, at)).toBe(true);
+  });
+
+  it("treats effective_to as an exclusive upper bound", () => {
+    const rule = mkRule({ effectiveTo: at });
+    expect(withinEffectiveDateRange(rule, new Date(at.getTime() - 1))).toBe(true);
+    expect(withinEffectiveDateRange(rule, at)).toBe(false);
+  });
+
+  it("ignores recurrence fields — it gates only on the calendar range", () => {
+    // A recurring window whose weekday/time would not match `at` is still
+    // within the (open) date range: the recurrence gate is a separate concern.
+    const rule = mkRule({
+      recurrenceDays: MONDAY,
+      recurrenceStartMinute: 0,
+      recurrenceEndMinute: 1,
+    });
+    expect(withinEffectiveDateRange(rule, at)).toBe(true);
+  });
+
+  it("evaluates bounded [from, to) ranges and rejects empty or inverted bounds", () => {
+    const start = new Date("2024-06-01T00:00:00Z");
+    const end = new Date("2024-06-10T00:00:00Z");
+    const bounded = mkRule({ effectiveFrom: start, effectiveTo: end });
+    expect(withinEffectiveDateRange(bounded, new Date(start.getTime() - 1))).toBe(false);
+    expect(withinEffectiveDateRange(bounded, start)).toBe(true);
+    expect(withinEffectiveDateRange(bounded, new Date(end.getTime() - 1))).toBe(true);
+    expect(withinEffectiveDateRange(bounded, end)).toBe(false);
+
+    // Empty (from === to) and inverted (from > to) ranges never match.
+    expect(withinEffectiveDateRange(mkRule({ effectiveFrom: at, effectiveTo: at }), at)).toBe(
+      false,
+    );
+    expect(withinEffectiveDateRange(mkRule({ effectiveFrom: end, effectiveTo: start }), at)).toBe(
+      false,
+    );
+  });
+
+  it("fails closed when `at` or either bound is an invalid Date", () => {
+    const invalid = new Date(Number.NaN);
+    expect(withinEffectiveDateRange(mkRule(), invalid)).toBe(false);
+    expect(withinEffectiveDateRange(mkRule({ effectiveFrom: invalid }), at)).toBe(false);
+    expect(withinEffectiveDateRange(mkRule({ effectiveTo: invalid }), at)).toBe(false);
+  });
+});
 
 describe("isRuleActiveAt — date gate", () => {
   const at = new Date("2024-06-03T12:00:00Z");
