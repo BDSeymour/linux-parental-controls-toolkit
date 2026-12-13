@@ -11,16 +11,17 @@
  * weekday, ready to hand to {@link TimekprClient.setWeeklyAllowedHours} /
  * `buildWeeklyAllowedHoursCommands`.
  *
- * Only the **recurring** layer is resolved: no budgets, no grants, no
- * date-specific overrides. `timekpra` allowed-hours is a *static weekly* grid;
- * date-specific overrides (#142) adjust the daily *limit*, not this grid, and
- * are a later, separately-composed layer.
+ * By default only the **recurring** layer is resolved (no budgets, grants, or
+ * date-specific overrides — ADR 0012 §3). Passing {@link WeeklyWindowsInput.exceptions}
+ * folds active overrides into the resolved reference week for the date-override
+ * enforcement push (#399), which reconciles periodically so weekday-slot
+ * aliasing does not outlive an override. Omit it for the standing push.
  *
  * License boundary: none touched — pure TypeScript over the policy model and a
  * type-only import of the transport's weekly shape.
  */
 import { isoWeekday, localCalendarDate } from "./budget-window.js";
-import { effectivePolicy } from "./resolve.js";
+import { effectivePolicy, type ExceptionInput } from "./resolve.js";
 import type { ScheduleRule } from "./schedule-precedence.js";
 import type { TimeWindow, WeeklyAllowedWindows } from "../transport/timekpr/allowed-hours.js";
 import type { IsoWeekday } from "../transport/timekpr/commands.js";
@@ -40,6 +41,8 @@ export interface WeeklyWindowsInput {
   readonly tz: string;
   /** Any instant within the target week; its seven local days are resolved. */
   readonly reference: Date;
+  /** Optional date-specific overrides (#399) in precedence order; defaults to `[]` (standing grid). */
+  readonly exceptions?: readonly ExceptionInput[];
 }
 
 /**
@@ -76,6 +79,7 @@ function addCalendarDays(date: CalendarDate, days: number): CalendarDate {
  */
 export function resolveWeeklyAllowedWindows(input: WeeklyWindowsInput): WeeklyAllowedWindows {
   const { schedules, tz, reference } = input;
+  const exceptions = input.exceptions ?? [];
   const today = localCalendarDate(reference, tz);
   const referenceWeekday = isoWeekday(today.year, today.month, today.day);
   const monday = addCalendarDays(today, -(referenceWeekday - 1));
@@ -83,7 +87,7 @@ export function resolveWeeklyAllowedWindows(input: WeeklyWindowsInput): WeeklyAl
   const byWeekday = new Map<IsoWeekday, readonly TimeWindow[]>();
   for (const [offset, weekday] of ISO_WEEKDAYS.entries()) {
     const date = addCalendarDays(monday, offset);
-    const effective = effectivePolicy({ date, tz, schedules, budgets: [], grants: [] });
+    const effective = effectivePolicy({ date, tz, schedules, budgets: [], grants: [], exceptions });
     byWeekday.set(weekday, effective.allowedWindows);
   }
   return byWeekday;

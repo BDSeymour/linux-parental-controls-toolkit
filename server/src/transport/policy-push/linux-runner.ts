@@ -130,6 +130,7 @@ export function createLinuxPolicyRunner(options: LinuxPolicyRunnerOptions): Plat
         schedules: ctx.schedules,
         budgets: ctx.budgets,
         now: ctx.now,
+        ...(ctx.exceptions !== undefined ? { exceptions: ctx.exceptions } : {}),
       });
       const timekpr = buildClient({
         client: ctx.client,

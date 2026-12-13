@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import type { BudgetInput } from "../../../src/policy/resolve.js";
+import type { BudgetInput, ExceptionInput } from "../../../src/policy/resolve.js";
 import type { ScheduleRule } from "../../../src/policy/schedule-precedence.js";
 import { buildWeeklyAllowedHoursCommands } from "../../../src/transport/timekpr/allowed-hours.js";
 import {
@@ -124,6 +124,57 @@ describe("resolvePolicyPush", () => {
 
     expect(resolved.weekly.get(1)).toEqual([{ start: 360, end: 1440 }]);
     expect(resolved.weekly.get(7)).toEqual([{ start: 360, end: 1440 }]);
+  });
+
+  describe("date-specific overrides (#399)", () => {
+    /** A whole-Wednesday (2026-06-17, the NOW day) `overall` deny override. */
+    function denyWednesday(overrides: Partial<ExceptionInput> = {}): ExceptionInput {
+      return {
+        id: 1,
+        targetKind: "overall",
+        targetId: null,
+        action: "deny",
+        effectiveFrom: new Date("2026-06-17T00:00:00Z"),
+        expiresAt: new Date("2026-06-18T00:00:00Z"),
+        createdAt: new Date("2026-06-01T00:00:00Z"),
+        ...overrides,
+      };
+    }
+
+    it("forwards exceptions to the weekly grid and defaults to the standing grid when omitted", () => {
+      const withOverride = resolvePolicyPush({
+        tz: "UTC",
+        schedules: [],
+        budgets: [],
+        now: NOW,
+        exceptions: [denyWednesday()],
+      });
+      const standing = resolvePolicyPush({ tz: "UTC", schedules: [], budgets: [], now: NOW });
+
+      expect(withOverride.weekly.get(3)).toEqual([]);
+      expect(standing.weekly.get(3)).toEqual([{ start: 0, end: 1440 }]);
+      for (const weekday of [1, 2, 4, 5, 6, 7] as const) {
+        expect(withOverride.weekly.get(weekday)).toEqual([{ start: 0, end: 1440 }]);
+      }
+    });
+
+    it("never changes the seconds limits (an exception carries no time amount)", () => {
+      const budgets: BudgetInput[] = [
+        { scope: "overall", targetId: null, window: "daily", secondsAllowed: 7200 },
+        { scope: "overall", targetId: null, window: "weekly", secondsAllowed: 36000 },
+      ];
+      const resolved = resolvePolicyPush({
+        tz: "UTC",
+        schedules: [],
+        budgets,
+        now: NOW,
+        exceptions: [denyWednesday()],
+      });
+      // Allowed-hours reflect the override, but the daily/weekly seconds do not.
+      expect(resolved.weekly.get(3)).toEqual([]);
+      expect(resolved.perWeekdaySeconds).toEqual([7200, 7200, 7200, 7200, 7200, 7200, 7200]);
+      expect(resolved.weeklySeconds).toBe(36000);
+    });
   });
 
   describe("unrestrictedPolicyPush (#253 unmanage)", () => {

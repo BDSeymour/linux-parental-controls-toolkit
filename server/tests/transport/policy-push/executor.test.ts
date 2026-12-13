@@ -16,7 +16,9 @@ import {
   addUserToGroup,
   createBudget,
   createClient,
+  createException,
   createGroupBudget,
+  createGroupException,
   createGroupSchedule,
   createSchedule,
   createUser,
@@ -37,6 +39,7 @@ import {
   type PolicyPushRunnerLogger,
 } from "../../../src/transport/policy-push/linux-runner.js";
 import { createPlatformRunnerRegistry } from "../../../src/transport/policy-push/platform-runner.js";
+import type { WeeklyAllowedWindows } from "../../../src/transport/timekpr/allowed-hours.js";
 import type { ActionExecutor, QueuedAction } from "../../../src/transport/queue/types.js";
 import { SshCommandError, SshUnreachableError } from "../../../src/transport/ssh/errors.js";
 import { testDb, type TestDb } from "../../helpers/db.js";
@@ -48,6 +51,7 @@ interface RecordedClient {
   readonly client: PolicyPushClient;
   readonly calls: string[];
   built?: PolicyPushClientTarget;
+  weekly?: WeeklyAllowedWindows;
 }
 
 function recordingClient(behaviour?: { rejectWith?: Error }): RecordedClient {
@@ -71,6 +75,7 @@ function recordingClient(behaviour?: { rejectWith?: Error }): RecordedClient {
         await maybeReject();
       },
       async setWeeklyAllowedHours(weekly) {
+        rec.weekly = weekly;
         calls.push(`setWeeklyAllowedHours:${weekly.size}`);
         await maybeReject();
       },
@@ -90,6 +95,8 @@ function linuxExecutor(args: {
   buildClient: PolicyPushClientFactory;
   runnerLog?: PolicyPushRunnerLogger;
   executorLog?: PolicyPushExecutorLogger;
+  includeExceptions?: boolean;
+  now?: () => Date;
 }): ActionExecutor {
   const runner = createLinuxPolicyRunner({
     buildClient: args.buildClient,
@@ -101,6 +108,8 @@ function linuxExecutor(args: {
     defaultTz: args.defaultTz,
     registry,
     ...(args.executorLog !== undefined ? { log: args.executorLog } : {}),
+    ...(args.includeExceptions !== undefined ? { includeExceptions: args.includeExceptions } : {}),
+    ...(args.now !== undefined ? { now: args.now } : {}),
   });
 }
 
@@ -562,5 +571,80 @@ describe("createPolicyPushExecutor", () => {
     await expect(
       executor({ clientId, coalesceKey: "user:1", kind: "policy.push", payload: { nope: true } }),
     ).rejects.toBeInstanceOf(ZodError);
+  });
+
+  describe("date-specific override push (includeExceptions, #399)", () => {
+    // Wed 2026-06-17 12:00 UTC → reference week Mon 2026-06-15 … Sun 2026-06-21 (Wed = weekday 3).
+    const NOW = new Date("2026-06-17T12:00:00Z");
+    const WED_WINDOW = {
+      effectiveFrom: new Date("2026-06-17T00:00:00Z"),
+      expiresAt: new Date("2026-06-18T00:00:00Z"),
+    } as const;
+
+    function runOverride(rec: RecordedClient, includeExceptions: boolean): ActionExecutor {
+      return linuxExecutor({
+        db,
+        defaultTz: "UTC",
+        buildClient: () => rec.client,
+        includeExceptions,
+        now: () => NOW,
+      });
+    }
+
+    it("folds an active overall deny override into the pushed grid when includeExceptions is set", async () => {
+      const { userId, clientId } = setup();
+      createException(db, { userId, targetKind: "overall", action: "deny", ...WED_WINDOW });
+
+      const rec = recordingClient();
+      await runOverride(rec, true)(action(clientId, userId));
+
+      expect(rec.weekly?.get(3)).toEqual([]);
+      expect(rec.weekly?.get(1)).toEqual([{ start: 0, end: 1440 }]);
+    });
+
+    it("ignores exceptions for the standing push (includeExceptions defaults false)", async () => {
+      const { userId, clientId } = setup();
+      createException(db, { userId, targetKind: "overall", action: "deny", ...WED_WINDOW });
+
+      const rec = recordingClient();
+      await runOverride(rec, false)(action(clientId, userId));
+
+      expect(rec.weekly?.get(3)).toEqual([{ start: 0, end: 1440 }]);
+    });
+
+    it("resolves an expired override to the standing grid (auto-revert on replay)", async () => {
+      const { userId, clientId } = setup();
+      createException(db, {
+        userId,
+        targetKind: "overall",
+        action: "deny",
+        effectiveFrom: new Date("2026-06-10T00:00:00Z"),
+        expiresAt: new Date("2026-06-11T00:00:00Z"),
+      });
+
+      const rec = recordingClient();
+      await runOverride(rec, true)(action(clientId, userId));
+
+      for (const weekday of [1, 2, 3, 4, 5, 6, 7] as const) {
+        expect(rec.weekly?.get(weekday)).toEqual([{ start: 0, end: 1440 }]);
+      }
+    });
+
+    it("includes an inherited group override via gatherUserExceptions", async () => {
+      const { userId, clientId } = setup();
+      const group = createUserGroup(db, { name: "Kids" });
+      addUserToGroup(db, group.id, userId);
+      createGroupException(db, {
+        userGroupId: group.id,
+        targetKind: "overall",
+        action: "deny",
+        ...WED_WINDOW,
+      });
+
+      const rec = recordingClient();
+      await runOverride(rec, true)(action(clientId, userId));
+
+      expect(rec.weekly?.get(3)).toEqual([]);
+    });
   });
 });

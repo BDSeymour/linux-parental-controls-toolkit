@@ -26,7 +26,7 @@
  */
 import type { Platform } from "../../policy/enums.js";
 import type { ClientRow } from "../../policy/repository.js";
-import type { BudgetInput } from "../../policy/resolve.js";
+import type { BudgetInput, ExceptionInput } from "../../policy/resolve.js";
 import type { ScheduleRule } from "../../policy/schedule-precedence.js";
 
 /**
@@ -59,6 +59,8 @@ export interface PolicyEnforcementContext {
   readonly budgets: readonly BudgetInput[];
   /** The reference instant the week and "today" are resolved against. */
   readonly now: Date;
+  /** Optional date-specific overrides (#399) in precedence order; omitted by standing pushes. */
+  readonly exceptions?: readonly ExceptionInput[];
 }
 
 /**

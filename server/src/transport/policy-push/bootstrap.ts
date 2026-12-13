@@ -28,6 +28,7 @@ import type { Settings } from "../../config.js";
 import type { PolicyDb } from "../../policy/db.js";
 import { getClient } from "../../policy/repository.js";
 import { AuditingTransport, DrizzleAuditSink, type AuditableTransport } from "../audit/index.js";
+import { startDateOverridePush, EXCEPTION_PUSH_KIND } from "../exception-push/index.js";
 import {
   SshClientConnectionVerifier,
   SshClientProber,
@@ -258,14 +259,36 @@ export function createPolicyPushTransport(
       ),
   });
 
-  // The drainer replays both kinds: standing policy pushes and queued same-day
-  // adjustments. The dispatcher above only ever pushes `policy.push`, so it
-  // keeps driving that executor directly.
+  // Exception-inclusive push executor (#399); re-reads DB state on replay so an
+  // expired queued override auto-reverts to standing.
+  const exceptionExecutor = createPolicyPushExecutor({
+    db,
+    registry,
+    defaultTz: settings.defaultTz,
+    log,
+    includeExceptions: true,
+    ...(options.now !== undefined ? { now: options.now } : {}),
+  });
+
+  // The drainer replays three kinds: standing policy pushes, queued same-day
+  // adjustments, and date-specific override pushes. The dispatcher above only
+  // ever pushes `policy.push`, so it keeps driving that executor directly.
   const drainExecutor = compositeExecutor({
     [POLICY_PUSH_KIND]: executor,
     [TIME_TODAY_KIND]: timeTodayExecutor,
+    [EXCEPTION_PUSH_KIND]: exceptionExecutor,
   });
   const drainer = startOfflineQueueDrainer({ db, probe, executor: drainExecutor, log });
+
+  // Date-override reconcile scheduler (#399), started only with live SSH transport.
+  const overridePush = startDateOverridePush({
+    db,
+    executor: exceptionExecutor,
+    defaultTz: settings.defaultTz,
+    log,
+    pattern: settings.exceptionPush.cron,
+    ...(options.now !== undefined ? { now: options.now } : {}),
+  });
 
   // The same-day "Add time today" lever (#257): a synchronous, audited
   // `--settimeleft` over the audited SSH `timekpra` client, attributed to the
@@ -330,6 +353,7 @@ export function createPolicyPushTransport(
     prober,
     verifier,
     dispose: (): void => {
+      overridePush.stop();
       drainer.stop();
       ssh.disposeAll();
     },

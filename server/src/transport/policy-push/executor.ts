@@ -49,7 +49,11 @@
 import { z } from "zod";
 
 import type { PolicyDb } from "../../policy/db.js";
-import { gatherUserBudgets, gatherUserScheduleRules } from "../../policy/group-resolution.js";
+import {
+  gatherUserBudgets,
+  gatherUserExceptions,
+  gatherUserScheduleRules,
+} from "../../policy/group-resolution.js";
 import { getClient, getUser, listUserLinks } from "../../policy/repository.js";
 import type { ActionExecutor, QueuedAction } from "../queue/types.js";
 import { policyPushPayloadSchema } from "./payload.js";
@@ -92,6 +96,12 @@ export interface PolicyPushExecutorOptions {
   readonly log?: PolicyPushExecutorLogger;
   /** Clock for the reference instant; overridable in tests. Defaults to `new Date()`. */
   readonly now?: () => Date;
+  /**
+   * When `true`, fold `gatherUserExceptions` into the allowed-hours grid (#399).
+   * Defaults to `false` (standing recurring push). Re-read from DB on every run
+   * so a queued override replayed after expiry resolves back to standing.
+   */
+  readonly includeExceptions?: boolean;
 }
 
 /**
@@ -102,6 +112,7 @@ export interface PolicyPushExecutorOptions {
 export function createPolicyPushExecutor(options: PolicyPushExecutorOptions): ActionExecutor {
   const { db, registry, defaultTz, log } = options;
   const now = options.now ?? ((): Date => new Date());
+  const includeExceptions = options.includeExceptions ?? false;
 
   return async function execute(action: QueuedAction): Promise<void> {
     const { userId, reason, detail } = policyPushPayloadSchema.parse(action.payload);
@@ -158,6 +169,7 @@ export function createPolicyPushExecutor(options: PolicyPushExecutorOptions): Ac
     // reaches the client instead of being display-only.
     const budgets = gatherUserBudgets(db, userId);
     const schedules = gatherUserScheduleRules(db, userId);
+    const exceptions = includeExceptions ? gatherUserExceptions(db, userId) : undefined;
 
     await runner.enforce({
       client,
@@ -168,6 +180,7 @@ export function createPolicyPushExecutor(options: PolicyPushExecutorOptions): Ac
       schedules,
       budgets,
       now: now(),
+      ...(exceptions !== undefined ? { exceptions } : {}),
     });
   };
 }
